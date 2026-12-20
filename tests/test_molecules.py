@@ -125,3 +125,21 @@ class TestMolecules(unittest.TestCase):
             capped.prepareMCPB(str(path))
             self.assertEqual(len(capped.metalBonds), 8)
             self.assertEqual([len(c) for c in capped.connected], [1, 1, 4, 4, 4, 4])
+
+    @unittest.skipUnless(shutil.which('packmol'), 'Requires Packmol on PATH')
+    def test_packmol_solvates_recorded_cisplatin(self):
+        from PyConSolv.interfaces.charmm import DB_DIR
+        from PyConSolv.interfaces.packmol import PackmolInterface
+        with TempDir() as d:
+            solute = REFERENCE / 'MCPB_setup/LIG_dry.pdb'
+            water = Path(DB_DIR, 'water_tip3p.pdb')
+            box = PackmolInterface()
+            path = box.buildBox(str(solute), [str(water)], d, padding=6)
+            self.assertTrue(path)
+            packed = pmd.formats.PDBFile.parse(path, skip_bonds=True)
+            count = box.solventCount(np.prod(box.box[:3]), 18.015, 1)
+            self.assertGreater(count, 100)
+            self.assertEqual(len(packed.atoms), 11 + 3 * count)
+            # Fixed packing must not distort or displace cisplatin.
+            dry = pmd.formats.PDBFile.parse(str(solute), skip_bonds=True)
+            np.testing.assert_allclose(packed.coordinates[:11], dry.coordinates, atol=0.001)

@@ -104,7 +104,7 @@ class TleapAdder:
                     return 0
         flag = 0
         try:
-            print('writing into ' + path)
+            print(f'writing into {path}')
             f = open(path,'w')
             for line in self.tleap:
                 if 'loadmol2' in line and flag == 0:

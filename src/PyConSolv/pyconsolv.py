@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-import os
 import argparse
-
 import math
+import os
 from pathlib import Path
 
 from PyConSolv import __version__
@@ -29,7 +28,7 @@ def main(argv=None):
     # parametrization
     parser.add_argument('-c', '--charge', default=0, type=int, help='charge of the system, default 0')
     parser.add_argument('-s', '--solvent', default='Water', type=str,
-                        help='solvent to be used for MD simulations/ OM Calculations, default Water')
+                        help='solvent to be used for MD simulations and QM calculations, default Water')
     parser.add_argument('-noopt', '--noopt', action='store_false',
                         help='do not perform geometry optimization for parametrization')
     parser.add_argument('-box', '--box', default=10, type=positive,
@@ -76,7 +75,6 @@ def main(argv=None):
     parser.add_argument('-qmmm', '--qmmm', action='store_true',
                         help='use a qmmm approach to determine cluster energy ranking')
     parser.add_argument('-v', '--version', action='version', version='%(prog)s {}'.format(__version__))
-
 
     args = parser.parse_args(argv)
     original_dir = os.getcwd()
