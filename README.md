@@ -5,9 +5,9 @@
 
 PyConSolv prepares metal complexes and organic solutes for molecular dynamics in explicit solvent. It also clusters trajectories and ranks representative structures.
 
-## 1.1.0rc1
+## 1.1.0rc2
 
-This branch is a release candidate. It adds unattended runs, multi-metal and fragment parametrization, CHARMM36 file generation and an optional [internal RESP engine](docs/resp.md). The [release checks](docs/validation.md) distinguish tests with real molecular data from tests of external program interfaces.
+This release candidate supports unattended AMBER and CHARMM36 parametrization, [independent QM regions](docs/regions.md), an optional [internal RESP engine](docs/resp.md), [OpenMM dynamics and validation](docs/openmm.md) and [ligand torsion fits](docs/torsions.md). The [release checks](docs/validation.md) distinguish tests with real molecular data from tests of external program interfaces.
 
 | Workflow | Output | Programs in addition to the Python package |
 | --- | --- | --- |
@@ -79,6 +79,27 @@ pyconsolv complex.xyz --fragment --radius 4.0 --fragment-charge 0 --fragment-mul
 
 The fragment includes the neighborhoods of all detected metals, local rings and atoms needed to define coordination angles. Boundary atoms become hydrogen caps. Inspect `substructure/substructure.xyz` and verify the capped model's charge and spin, which otherwise default to the full system's values. Fragment hydrogens relax before the frequency calculation. The full structure still needs an optimization or single point and full-system charges. Only the fragment needs the costly Hessian. AMBER transfers metal bonds and angles by mapped atom identity. CHARMM uses the fragment Hessian with the full-system atom types. If the mapping fails, inspect the connectivity and try a larger fragment in a fresh directory.
 
+### Two metal sites separated by an MM linker
+
+Use `--plan-regions` to see which atoms enter each QM calculation. From the repository root, try the [platinum dimer](tests/Testfiles/diplatinum.xyz) and [sample job](docs/diplatinum.json).
+
+```sh
+mkdir pt-example
+cp tests/Testfiles/diplatinum.xyz docs/diplatinum.json pt-example/
+cd pt-example
+pyconsolv diplatinum.xyz --plan-regions --config diplatinum.json
+```
+
+At 4 Å this gives two 14-atom models including one cap each. Atoms 7–30 stay in the MM linker. Inspect `regions/preview/plan.json` and the capped XYZ files. To change the selection interactively, run `pyconsolv diplatinum.xyz --edit-regions edited.json --config diplatinum.json`. Check the charge, spin and residue names again after any changes.
+
+Start the [independent calculations](docs/jobs.md) in this directory when the external programs are available.
+
+```sh
+pyconsolv diplatinum.xyz --independent --config diplatinum.json --workers 2 --cpu 4 --memory 3000 --cache ../cache
+```
+
+Each site gets its own hydrogen relaxation, Hessian and metal parameters. Geometrically overlapping regions merge. Use a single group and include the relevant bridge atoms for coupled sites. The default still uses full-system QM for charges. To avoid a full-system calculation, supply mapped MM charges and add [`--regional-resp`](docs/charges.md). With this option the full structure retains its input coordinates. Add `--embedding` to include the static field of the surrounding atoms. Use `--scheduler slurm` for cluster jobs. The full assembly runs on the controller.
+
 ### CHARMM36
 
 ```sh
@@ -88,7 +109,13 @@ pyconsolv complex.xyz --forcefield charmm --solvent Water --headless
 
 The directory must contain `top_all36_cgenff.rtf`, `par_all36_cgenff.prm` and `toppar_water_ions.str`. Antechamber converts the organic ligand components for CGenFF. PyConSolv derives metal bonded terms from the ORCA Hessian. ParmEd assembles the topology and Packmol builds a TIP3P water box with 0.15 M NaCl and neutralizing ions.
 
-Use `charmm_setup/system.{psf,pdb}` for the solute and `solvated.{psf,pdb}` for the box. Load the generated `system.rtf` and `system.prm` alongside the base force field. CHARMM stops at file preparation. Review ligand bond orders, CGenFF penalties, metal nonbonded parameters and charge states. Metal torsions and near-linear angles can have zero force constants. The implementation rejects incompatible geometries sharing an atom-type tuple. See [validation and limitations](docs/validation.md).
+Use `charmm_setup/system.{psf,pdb}` for the solute and `solvated.{psf,pdb}` for the box. Load the generated `system.rtf` and `system.prm` alongside the base force field. CHARMM stops at file preparation unless you select OpenMM. Review ligand bond orders, CGenFF penalties, metal nonbonded parameters and charge states. Metal torsions use zero-force placeholders. Linear bends use two transverse projections. The implementation rejects incompatible geometries sharing an atom-type tuple. See [validation and limitations](docs/validation.md).
+
+### Validation, OpenMM and torsion scans
+
+Install the optional backend with `python -m pip install '.[openmm]'` from the repository root. For a finished job, `pyconsolv job-directory --validate` reports dry geometry deviations, coordination and harmonic frequencies. A matching full-system Hessian enables the QM frequency comparison. `pyconsolv job-directory --openmm` minimizes the solvated system by default. Set the step count and other [OpenMM options](docs/openmm.md) in a JSON file for dynamics. Add `-ff charmm` for CHARMM directories. For a new calculation, `--engine openmm` selects this route after topology generation.
+
+Use [`pyconsolv torsions`](docs/torsions.md) to prepare ligand scans, run or resume ORCA optimizations and fit periodic terms after subtracting the MM energy. The fit writes parameters for review and a CSV energy profile. Apply the replacement terms before rebuilding the topology.
 
 ### Restarts and analysis
 

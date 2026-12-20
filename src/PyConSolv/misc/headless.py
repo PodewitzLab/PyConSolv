@@ -8,27 +8,45 @@ def load_config(filename):
     path = Path(filename).resolve()
     data = json.loads(path.read_text(encoding="utf-8"))
 
+    def resolve(value, key):
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{key} must be a non-empty path")
+        return str((path.parent / value).resolve())
+
     def validate(options, nested=False):
         allowed = {"fragment_charges", "counterion", "counterion_count", "ion_xyz",
                    "ion_charge", "solvent_xyz", "epsilon", "refrac", "save_solvent",
                    "load_solvent", "restraints", "overwrite", "analysis"}
         if not nested:
-            allowed.add("substructure")
+            allowed.update({"substructure", "regions", "workers", "scheduler", "slurm", "cache",
+                            "mm_charges", "embedding", "regional_resp", "openmm", "validation"})
         if not isinstance(options, dict):
             raise ValueError("Headless job settings must be a JSON object")
         unknown = set(options) - allowed
         if unknown:
             raise ValueError(f"Unknown job settings: {sorted(unknown)}")
-        for key in ("fragment_charges", "analysis"):
+        for key in ("fragment_charges", "analysis", "openmm", "validation", "slurm"):
             if key in options and not isinstance(options[key], dict):
                 raise ValueError(f"{key} must be a JSON object")
-        if type(options.get("overwrite", False)) is not bool:
-            raise ValueError("overwrite must be true or false")
-        for key in ("ion_xyz", "solvent_xyz", "save_solvent", "load_solvent"):
+        for key in ("overwrite", "embedding", "regional_resp"):
+            if key in options and type(options[key]) is not bool:
+                raise ValueError(f"{key} must be true or false")
+        if "regions" in options and not isinstance(options["regions"], list):
+            raise ValueError("regions must be a list")
+        if options.get("cache") is None:
+            options.pop("cache", None)
+        for section in ("openmm", "validation"):
+            settings = options.get(section, {})
+            for key in ("output", "xyz", "hessian"):
+                if key in settings:
+                    settings[key] = resolve(settings[key], key)
+            if "params" in settings:
+                if not isinstance(settings["params"], list):
+                    raise ValueError("params must be a list of parameter paths")
+                settings["params"] = [resolve(name, "params") for name in settings["params"]]
+        for key in ("ion_xyz", "solvent_xyz", "save_solvent", "load_solvent", "cache"):
             if key in options:
-                if not isinstance(options[key], str) or not options[key].strip():
-                    raise ValueError(f"{key} must be a non-empty path")
-                options[key] = str((path.parent / options[key]).resolve())
+                options[key] = resolve(options[key], key)
         if "substructure" in options:
             validate(options["substructure"], nested=True)
 

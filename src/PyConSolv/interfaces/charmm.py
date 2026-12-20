@@ -1,6 +1,7 @@
 import os
 import shutil
 import subprocess
+from numbers import Integral
 
 import numpy as np
 
@@ -177,8 +178,9 @@ class CharmmInterface:
             target_total=target_total,
         )
 
-    def fitMetalCenters(self, xyz, hessian, types, bonds, metals, fragment=None):
-        """Project metal terms using full-structure CGenFF types, omitting caps."""
+    @staticmethod
+    def _metalTopology(types, bonds, metals):
+        """Enumerate angles and metal torsions on the complete, uncapped solute."""
         from itertools import combinations
         neighbours = [set() for _ in types]
         for a, b in bonds:
@@ -197,6 +199,9 @@ class CharmmInterface:
                     if metal_set.intersection(indices):
                         kinds = tuple(types[i] for i in indices)
                         torsions.add(min(kinds, kinds[::-1]))
+        return angles, torsions
+
+    def _writeMetalTorsions(self, torsions):
         if torsions:
             path = os.path.join(self.path, 'metal_torsions.prm')
             with open(path, 'w') as f:
@@ -206,30 +211,71 @@ class CharmmInterface:
                 f.write('END\n')
             self.prm_files.append(path)
 
+    def fitMetalCenters(self, xyz, hessian, types, bonds, metals, fragment=None):
+        """Project metal terms using full-structure CGenFF types, omitting caps."""
         if fragment is not None:
-            geometry, indices = fragment
-            if len(indices) != len(geometry.atoms):
-                raise ValueError('Fragment atom mapping has the wrong length')
-            mapped = {}
-            for i, original in enumerate(indices):
-                if original is None:
-                    continue
-                if (not 0 <= original < len(xyz.atoms) or original in mapped or
-                        geometry.atoms[i].upper() != xyz.atoms[original].upper()):
-                    raise ValueError('Inconsistent fragment atom mapping')
-                mapped[original] = i
-            try:
-                bonds = [tuple(mapped[x] for x in pair) for pair in bonds
-                         if metal_set.intersection(pair)]
-                angles = [tuple(mapped[x] for x in triple) for triple in angles
-                          if metal_set.intersection(triple)]
-                metals = [mapped[x] for x in metals]
-            except KeyError as exc:
-                raise ValueError('Fragment excludes a metal bond or angle. Increase --radius') from exc
-            types = [types[i] if i is not None else 'H' for i in indices]
-            xyz = geometry
+            return self.fitMetalRegions(xyz, types, bonds, metals, [(hessian, *fragment)])
+        angles, torsions = self._metalTopology(types, bonds, metals)
         self.generateMetalParams(xyz.coords, list(xyz.atoms), hessian,
                                  bonds, angles, metals, types)
+        self._writeMetalTorsions(torsions)
+
+    def fitMetalRegions(self, xyz, types, bonds, metals, regions):
+        """Fit each (Hessian path, local geometry, full-index map) independently.
+
+        Keep full-system metal names even when the local order differs. Null map
+        entries mark cap hydrogens, which participate in the QM calculation but
+        never in the final topology. Only one local Hessian is needed at a time.
+        """
+        metal_set = set(metals)
+        if not metal_set or len(metal_set) != len(metals) or len(types) != len(xyz.atoms):
+            raise ValueError('Invalid full-system CHARMM atom types or metal indices')
+        if any(types[i] != kind for i, kind in metalTypes(xyz.atoms, metals).items()):
+            raise ValueError('Expected distinct full-system metal types from assembleSolute')
+        angles, torsions = self._metalTopology(types, bonds, metals)
+        regions = list(regions)
+        locations = {}
+        for region, (_, geometry, indices) in enumerate(regions):
+            if len(indices) != len(geometry.atoms):
+                raise ValueError('Fragment atom mapping has the wrong length')
+            for local, original in enumerate(indices):
+                if original is None:
+                    if geometry.atoms[local].upper() != 'H':
+                        raise ValueError('Fragment excludes a non-hydrogen atom as a cap')
+                    continue
+                if (not isinstance(original, Integral) or isinstance(original, bool) or
+                        not 0 <= original < len(types) or original in locations or
+                        geometry.atoms[local].upper() != xyz.atoms[original].upper()):
+                    raise ValueError('Inconsistent or overlapping fragment atom mapping')
+                locations[original] = region, local
+
+        if not metal_set.issubset(locations) or {locations[m][0] for m in metals} != set(range(len(regions))):
+            raise ValueError('Each metal must belong to one region and each region must contain a metal')
+        # Assign each full-system metal term to exactly one local Hessian.
+        grouped = [([], []) for _ in regions]
+        for kind, terms in enumerate((bonds, angles)):
+            for term in terms:
+                if not metal_set.intersection(term):
+                    continue
+                if any(i not in locations for i in term) or len({locations[i][0] for i in term}) != 1:
+                    raise ValueError('Fragment excludes a metal bond or angle. Increase --radius')
+                region = locations[term[0]][0]
+                grouped[region][kind].append(tuple(locations[i][1] for i in term))
+
+        bond_params, angle_params = [], []
+        for (path, geometry, indices), (pairs, triples) in zip(regions, grouped):
+            local_types = [types[i] if i is not None else 'H' for i in indices]
+            local_metals = [j for j, i in enumerate(indices) if i in metal_set]
+            fitted = self.fftk.projectTerms(geometry.coords, parseOrcaHessian(path),
+                                             pairs, triples, local_metals, local_types)
+            bond_params.extend(fitted[0])
+            angle_params.extend(fitted[1])
+
+        rtf, prm = self.fftk.writeParameters(metals, xyz.atoms, types, bond_params,
+                                              angle_params, 'fftk_metal')
+        self.rtf_files.append(rtf)
+        self.prm_files.append(prm)
+        self._writeMetalTorsions(torsions)
 
     def generateMetalParams(self, xyz_coords_ang, elements: list,
                             hessian_file: str,

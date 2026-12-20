@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "PyConSolv"
-version = "1.1.0rc1"
+version = "1.1.0rc2"
 dynamic = ["dependencies"]
 authors = [
   { name="R. A. Talmazan", email="radu.talmazan@tuwien.ac.at" },
@@ -37,6 +37,9 @@ keywords = [
 
 [tool.hatch.metadata.hooks.requirements_txt]
 files = ["requirements.txt"]
+
+[project.optional-dependencies]
+openmm = ["openmm>=8"]
 
 [project.scripts]
 pyconsolv = "PyConSolv.pyconsolv:main"

@@ -110,6 +110,8 @@ class PyConSolv:
         self.headless = headless
         self.charge = 0
         self.fragment_full = False
+        self.regional_models = []
+        self.regional_charges = None
         self.engine = None
         self.MDEngine = None
         self.parameterChecker = None
@@ -364,6 +366,14 @@ class PyConSolv:
         except AttributeError:
             return 0
 
+        if self.regional_charges is not None:
+            # MM coordinates stay fixed. No full-system wavefunction is produced.
+            source = Path(self.inputpath, 'input.xyz')
+            shutil.copyfile(source, Path(self.inputpath, 'orca_calculations/opt/orca_opt.xyz'))
+            shutil.copyfile(source, Path(self.MCPB, 'input.xyz'))
+            self.restarter.write('orca')
+            return 1
+
         do_freq = self.hasMetal if freq is None else freq
 
         calculation = Calculation(self.inputpath + '/orca_calculations')
@@ -386,6 +396,9 @@ class PyConSolv:
 
         Class variables:
         """
+        from .misc.regional_jobs import (archive_artifacts, executable_key, file_digest,
+                                         restore_artifacts, store_artifacts)
+
         self.restarter.write('orca')
         shutil.copyfile(self.inputpath + '/orca_calculations/opt/orca_opt.xyz', self.inputpath + '/MCPB_setup/input.xyz')
         self.xyz = XYZ(self.db_file, self.db_metal_file)
@@ -406,21 +419,40 @@ class PyConSolv:
 
         # create mol2 files and run antechamber
         self.xyz.writeMol2Files()
-        antechamberFiles = self.xyz.molNotCreated
+        charges = dict(self.xyz.molNotCreated)
         ligands = self.xyz.ligands
+        cache = (self.headless or {}).get('cache')
+        if cache:
+            cache = Path(cache).resolve()
+            tools = executable_key(['antechamber', 'sqm', 'parmchk2'])
         self.amber = amberInterface(self.MCPB)
-        for filename in antechamberFiles:
-            self.status = self.amber.antechamber(*filename)
-            if self.status == 0:
-                error('antechamber for {}'.format(filename))
-                return 0
-
         print('Generating frcmod files for ligands:\n')
         for filename in ligands:
+            pdb, name = filename
+            if cache:
+                # Single-atom ligands already have a generated, charged MOL2.
+                source = pdb if name in charges else name + '.mol2'
+                outputs = [name + '.frcmod']
+                if name in charges:
+                    outputs.append(name + '.mol2')
+                key = dict(stage='amber-ligand', tools=tools, amberhome=os.getenv('AMBERHOME'),
+                           source=file_digest(Path(self.MCPB) / source), charge=charges.get(name))
+                if restore_artifacts(cache, self.MCPB, outputs, key):
+                    print(f'Restored AMBER ligand {name} from cache')
+                    self.status = 1
+                    continue
+                archive_artifacts(self.MCPB, outputs)
+            if name in charges:
+                self.status = self.amber.antechamber(name, charges[name])
+                if self.status == 0:
+                    error('antechamber for {}'.format(filename))
+                    return 0
             self.status = self.amber.runParmchk2(filename)
             if self.status == 0:
                 error('parmchk2 for {}'.format(filename))
                 return 0
+            if cache:
+                store_artifacts(cache, self.MCPB, outputs, key)
         self.hasMetal = self.xyz.hasMetal
 
         if self.hasMetal:  # if metal is detected, proceed with MCPB.py
@@ -443,7 +475,11 @@ class PyConSolv:
             return 1
 
     def _runRESP(self, directory, orcaname, cores):
-        if self.resp_engine == 'internal':
+        if self.regional_charges is not None:
+            rows = self.regional_charges.read_text().splitlines()
+            ordered = [rows[self.map.mapAtom(i + 1) - 1] for i in range(len(rows))]
+            Path(directory, orcaname + '.molden.chg').write_text('\n'.join(ordered) + '\n')
+        elif self.resp_engine == 'internal':
             from .interfaces.resp import fit_orca_resp
             fit_orca_resp(directory, orcaname, self.charge)
         elif not MultiWfnInterface(directory, orcaname=orcaname).run(cores):
@@ -500,16 +536,20 @@ class PyConSolv:
         self.restarter.write('multiwfn')
         return 1
 
-    def MCPB_script(self):
-        """
-        Run MCPB.py for the system (standard mode: QM-based Seminario step 2).
+    def _mapped_regions(self):
+        """Map each site's ORCA row to the reordered full model. Caps have no index."""
+        for folder, indices in self.regional_models:
+            yield folder, [self.map.mapReference(i + 1) - 1 if i is not None else None
+                           for i in indices]
 
-        Wraps MCPB_setup_step(use_qm=True) + MCPB_finalize() for backwards
-        compatibility with ConfGen.run(). Fragment mode calls these halves
-        directly with a merge step in between.
-        """
-        if self.MCPB_setup_step(use_qm=True) == 0:
+    def MCPB_script(self):
+        """Populate the metal terms from a full Hessian or mapped site fits."""
+        if self.MCPB_setup_step(use_qm=not self.regional_models) == 0:
             return 0
+        if self.regional_models:
+            from .misc.frcmod_merge import merge_regions_frcmod
+            sites = [(folder / 'MCPB_setup', ids) for folder, ids in self._mapped_regions()]
+            merge_regions_frcmod(sites, Path(self.MCPB))
         return self.MCPB_finalize()
 
     def MCPB_setup_step(self, use_qm: bool = True):
@@ -963,6 +1003,8 @@ class PyConSolv:
         if charge_method not in ('resp', 'water-interaction'):
             raise ValueError('Unknown CHARMM charge method')
         charmm = CharmmInterface(os.path.join(self.inputpath, 'charmm_setup'))
+        if self.headless and self.headless.get('cache'):
+            charmm.cgenff.cache = self.headless['cache']
         if not charmm.checkDependencies():
             return 0
         self.checkRestart()
@@ -970,7 +1012,7 @@ class PyConSolv:
                           cpu=cpu, memory=memory, multiplicity=multiplicity, opt=opt,
                           prepare_ions=False):
             return 0
-        use_freq = bool(self.hasMetal) and _fragment is None
+        use_freq = bool(self.hasMetal) and _fragment is None and not self.regional_models
         if self.restart < 2 and not self.orca(opt=opt, freq=use_freq):
             return 0
 
@@ -985,7 +1027,15 @@ class PyConSolv:
         xyzToCharmmPDB(opt_xyz, ligand_pdb)
         rtf, types, bonds, metals = charmm.assembleSolute(
             self.xyz, ligand_pdb, self._charmmMetalBondsAsIndices(), charge)
-        if metals:
+        if self.regional_models:
+            sites = []
+            for folder, ids in self._mapped_regions():
+                qm = folder / 'orca_calculations'
+                geom = XYZ(self.db_file, self.db_metal_file)
+                geom.readXYZ(qm / 'opt/orca_opt.xyz')
+                sites.append((qm / 'freq/orca_freq.hess', geom, ids))
+            charmm.fitMetalRegions(self.xyz, types, bonds, metals, sites)
+        elif metals:
             hess = root / 'freq' / 'orca_freq.hess'
             fragment = None
             if _fragment is not None:
@@ -1120,7 +1170,7 @@ class PyConSolv:
             self.checkRT()
 
         if self.restart < 2:
-            if self.orca(opt = opt) == 0:
+            if self.orca(opt=opt, freq=False if self.fragment_full else None) == 0:
                 return 0
 
         if self.restart < 3:
@@ -1138,6 +1188,8 @@ class PyConSolv:
             if self.tleap(solvent, box) == 0:
                 return 0
 
+        if engine == 'openmm':
+            return 1
         if self.restart < 8:
             if self.equilibration(cpu, engine, cart=cart, cartstr = cartstr) == 0:
                 return 0

@@ -2,6 +2,7 @@
 import argparse
 import math
 import os
+import sys
 from pathlib import Path
 
 from PyConSolv import __version__
@@ -16,9 +17,14 @@ def positive(value):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == 'torsions':
+        from PyConSolv.misc.torsions import main as torsions_main
+        return torsions_main(argv[1:])
     parser = argparse.ArgumentParser(prog='PyConSolv', fromfile_prefix_chars='@',
-                                     description='Parametrize an XYZ structure or analyze a trajectory.')
-    parser.add_argument('input', help='XYZ input file or trajectory basename for analysis')
+                                     description='Parametrize an XYZ structure or analyze a trajectory.',
+                                     epilog='Use pyconsolv torsions --help for QM scans and torsion fitting.')
+    parser.add_argument('input', help='XYZ file, prepared job directory, or trajectory basename for analysis')
     parser.add_argument('--headless', action='store_true', help='disable GUI and terminal prompts')
     parser.add_argument('--config', metavar='JOB.json', help='headless job settings, including fragment_charges')
     parser.add_argument('--resp-engine', choices=['multiwfn', 'internal'], default='multiwfn',
@@ -33,7 +39,7 @@ def main(argv=None):
                         help='do not perform geometry optimization for parametrization')
     parser.add_argument('-box', '--box', default=10, type=positive,
                         help='set the box size to use with ambertools, for solvating the system')
-    parser.add_argument('-e', '--engine', default='amber', choices=['amber', 'gromacs'],
+    parser.add_argument('-e', '--engine', default='amber', choices=['amber', 'gromacs', 'openmm'],
                         help='MD engine to be used for equilibration and simulation')
     parser.add_argument('-ff', '--forcefield', default='amber', type=str,
                         choices=['amber', 'charmm'],
@@ -53,6 +59,18 @@ def main(argv=None):
                         help='enable substructure/fragment parametrization mode')
     parser.add_argument('-r', '--radius', default=4.0, type=float,
                         help='radius around metal for substructure extraction (Angstroms), default 4.0')
+
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--independent', action='store_true', help='run a capped QM job per independent region')
+    modes.add_argument('--plan-regions', action='store_true', help='preview region selections without running QM')
+    modes.add_argument('--edit-regions', metavar='SAVE.json', help='edit a region configuration in 3D')
+    parser.add_argument('--regional-resp', action='store_true', help='fit RESP on regions only, using mm_charges elsewhere')
+    parser.add_argument('--embedding', action='store_true', help='embed regions in fixed external mm_charges')
+    parser.add_argument('--workers', type=positive, help='maximum concurrent region jobs (default 1)')
+    parser.add_argument('--scheduler', choices=['local', 'slurm'], help='region job scheduler')
+    parser.add_argument('--cache', metavar='DIR', help='reuse matching ligand and region results')
+    parser.add_argument('--openmm', action='store_true', help='minimize or simulate with OpenMM, accepts a job directory')
+    parser.add_argument('--validate', action='store_true', help='check dry MM parameters against QM, accepts a job directory')
 
     # ORCA settings
     parser.add_argument('-m', '--method', default='PBE0', type=str,
@@ -80,13 +98,72 @@ def main(argv=None):
     original_dir = os.getcwd()
     try:
         job = load_config(args.config) if args.config else ({} if args.headless else None)
+        if args.cache:
+            job = dict(job or {}, cache=str(Path(args.cache).resolve()))
+        if args.openmm:
+            if args.engine == 'gromacs':
+                raise ValueError('Choose one MD engine')
+            args.engine = 'openmm'
+        regional = args.independent or args.plan_regions or args.edit_regions
+        if regional:
+            job = dict(job or {})
+            if args.embedding:
+                job['embedding'] = True
+            if args.regional_resp:
+                job['regional_resp'] = True
+            if args.scheduler:
+                job['scheduler'] = args.scheduler
+            if args.workers:
+                job['workers'] = args.workers
+        post = args.engine == 'openmm' or args.validate
+        if args.analyze and (regional or post):
+            raise ValueError('Region setup, validation and OpenMM require parametrization or a job directory')
+        path = Path(args.input).resolve()
+        if args.engine == 'openmm' and (args.restraint or args.cartesianrst):
+            raise ValueError('Restraints are unavailable for OpenMM')
+        if path.is_dir() and post:
+            if regional or args.fragment or args.regional_resp or args.embedding:
+                raise ValueError('Region selection requires an XYZ file')
+            return postprocess(path, args, job)
+        if not regional and (args.embedding or args.regional_resp or args.workers or args.scheduler
+                             or set(job or {}) & {'regions', 'workers', 'scheduler', 'slurm',
+                                                 'regional_resp', 'embedding', 'mm_charges'}):
+            raise ValueError('Region settings require --independent, --edit-regions or --plan-regions')
+        if post and (args.plan_regions or args.edit_regions):
+            raise ValueError('Preview and editing cannot run OpenMM or validation')
+        if post:
+            postprocess(path.parent, args, job, preflight=True)
         status = dispatch(args, job)
-    except (ValueError, RuntimeError, OSError, EOFError) as exc:
+        if status and post:
+            postprocess(path.parent, args, job)
+    except (ValueError, RuntimeError, OSError, EOFError, ImportError) as exc:
         parser.exit(1, f'PyConSolv: {exc}\n')
     finally:
         os.chdir(original_dir)
     if status == 0:
         parser.exit(1, 'PyConSolv: calculation failed. Check the preceding output.\n')
+
+
+def postprocess(path, args, job, *, preflight=False):
+    from inspect import signature
+    from PyConSolv.interfaces.openmm_engine import run_openmm, validate_parameters
+    actions = []
+    if args.validate:
+        actions.append(('validation', validate_parameters))
+    if args.engine == 'openmm':
+        actions.append(('openmm', run_openmm))
+    for section, action in actions:
+        try:
+            signature(action).bind(path, args.forcefield, **(job or {}).get(section, {}))
+        except TypeError as exc:
+            raise ValueError(f'Invalid {section} options: {exc}') from exc
+    if preflight:
+        from PyConSolv.interfaces.openmm_engine import _openmm
+        _openmm()
+        return
+    for section, action in actions:
+        result = action(path, args.forcefield, **(job or {}).get(section, {}))
+        print(f"{section} report in {result['output']}")
 
 
 def dispatch(args, job):
@@ -103,11 +180,15 @@ def dispatch(args, job):
 
     if path.suffix.lower() != '.xyz' or not path.is_file():
         raise ValueError(f'Expected an existing XYZ file: {path}')
+    if (not (args.independent or args.edit_regions or args.plan_regions)
+            and (path.parent / 'pyconsolv.restart').exists()
+            and (path.parent / 'regions/assembly.json').exists()):
+        raise ValueError('Resume this regional job with --independent and the original settings')
     if args.charge_method != 'resp' and (args.forcefield != 'charmm' or args.resp_engine != 'multiwfn'):
         raise ValueError('Water-interaction charges require CHARMM and cannot be combined with internal RESP')
-    if args.forcefield == 'charmm' and (args.engine != 'amber' or args.restraint or args.cartesianrst):
-        raise ValueError('CHARMM generates parameters and PSF/PDB files, without MD engine or restraint setup')
-    if not args.fragment and (args.fragment_charge is not None or args.fragment_multiplicity is not None):
+    if args.forcefield == 'charmm' and (args.engine == 'gromacs' or args.restraint or args.cartesianrst):
+        raise ValueError('CHARMM does not support GROMACS or restraint setup')
+    if not (args.fragment or args.independent or args.plan_regions) and (args.fragment_charge is not None or args.fragment_multiplicity is not None):
         raise ValueError('Fragment charge and multiplicity require --fragment')
     if not math.isfinite(args.radius) or args.radius <= 0:
         raise ValueError('Fragment radius must be positive and finite')
@@ -119,6 +200,15 @@ def dispatch(args, job):
                    cpu=args.cpu, memory=args.memory or 2000, solvent=args.solvent,
                    multiplicity=args.multiplicity, opt=args.noopt, box=args.box)
     md = dict(engine=args.engine, rst=args.restraint, cart=args.cartesianrst, cartstr=args.cartesianrststr)
+    if args.edit_regions or args.independent or args.plan_regions:
+        from PyConSolv.misc.regional_workflow import run_independent, original_geometry
+        if args.edit_regions:
+            from PyConSolv.misc.region_editor import edit_regions
+            edit_regions(original_geometry(path), args.radius, job.get('regions'), args.edit_regions, config=job)
+            return 1
+        if args.charge_method != 'resp' and job.get('regional_resp'):
+            raise ValueError('Regional RESP cannot be combined with water-interaction charges')
+        return run_independent(path, job, args, options, md)
     if args.fragment:
         from PyConSolv.misc.Task import Task
         task = Task(str(path), resp_engine=args.resp_engine, headless=job)

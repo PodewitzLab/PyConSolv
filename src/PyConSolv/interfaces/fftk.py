@@ -128,14 +128,22 @@ def seminarioAngle(H_bohr: np.ndarray, coords_ang: np.ndarray,
     n = np.cross(u_jk, u_ji)
     n_norm = float(np.linalg.norm(n))
     if n_norm < 1e-8:
-        # Near-linear angle; Seminario degenerate. Return placeholder.
-        return 0.0, theta0
-    n /= n_norm
-    u_PA = np.cross(n, u_ji)   # perpendicular to j-i, in-plane
-    u_PC = np.cross(u_jk, n)   # perpendicular to j-k, in-plane
+        # A linear angle has no unique bending plane. Use the mean stiffness
+        # of the two transverse modes. The squared projections of eigenvector
+        # v onto any such pair sum to 1 - (v . bond_axis)**2.
+        def transverse(block, axis):
+            values, vectors = np.linalg.eigh(block)
+            weights = np.maximum(0.0, 1.0 - (vectors.T @ axis)**2)
+            return 0.5 * float(np.abs(values) @ weights)
 
-    kA_bohr2 = _projectedSum(_crossBlock(H_bohr, i, j), u_PA)
-    kC_bohr2 = _projectedSum(_crossBlock(H_bohr, k, j), u_PC)
+        kA_bohr2 = transverse(_crossBlock(H_bohr, i, j), u_ji)
+        kC_bohr2 = transverse(_crossBlock(H_bohr, k, j), u_jk)
+    else:
+        n /= n_norm
+        u_PA = np.cross(n, u_ji)   # perpendicular to j-i, in-plane
+        u_PC = np.cross(u_jk, n)   # perpendicular to j-k, in-plane
+        kA_bohr2 = _projectedSum(_crossBlock(H_bohr, i, j), u_PA)
+        kC_bohr2 = _projectedSum(_crossBlock(H_bohr, k, j), u_PC)
 
     # Convert k_A, k_C to kcal/mol/A^2 (length^-2 units)
     kA = kA_bohr2 * HA_BOHR2_TO_KCAL_ANG2
@@ -295,15 +303,24 @@ class FFTKBondedInterface:
 
         Returns (rtf_path, prm_path).
         """
-        penalties = penalties or {}
-        metal_set = set(metal_indices)
-
-        n = len(elements)
-        if hessian.shape != (3*n, 3*n) or not np.isfinite(hessian).all():
-            raise ValueError('Hessian size or values do not match the CHARMM geometry')
         types = list(atom_types)
         for m, name in metalTypes(elements, metal_indices).items():
             types[m] = name
+        terms = self.projectTerms(xyz_coords_ang, hessian, bonds, angles,
+                                  metal_indices, types, penalties)
+        return self.writeParameters(metal_indices, elements, types, *terms, out_basename)
+
+    def projectTerms(self, xyz_coords_ang, hessian, bonds, angles, metal_indices,
+                     types, penalties=None):
+        """Project one Hessian using local indices and already assigned global types."""
+        penalties = penalties or {}
+        metal_set = set(metal_indices)
+        n = len(types)
+        xyz_coords_ang = np.asarray(xyz_coords_ang, dtype=float)
+        if xyz_coords_ang.shape != (n, 3) or not np.isfinite(xyz_coords_ang).all():
+            raise ValueError('Invalid CHARMM geometry or atom type count')
+        if hessian.shape != (3*n, 3*n) or not np.isfinite(hessian).all():
+            raise ValueError('Hessian size or values do not match the CHARMM geometry')
 
         # ----- derive bond parameters -----
         bond_params = []  # list of (type_i, type_j, Kb, b0)
@@ -321,16 +338,25 @@ class FFTKBondedInterface:
             Kth, th0 = seminarioAngle(hessian, xyz_coords_ang, i, j, k)
             angle_params.append((types[i], types[j], types[k], Kth, th0))
 
-        # ----- write RTF (metal MASS + minimal single-atom RESI blocks) -----
+        return bond_params, angle_params
+
+    def writeParameters(self, metal_indices, elements, types, bond_params,
+                        angle_params, out_basename):
+        """Validate all projected terms before writing a single shared parameter set."""
+        bond_params = list(_groupTerms(bond_params))
+        angle_params = list(_groupTerms(angle_params))
         rtf_path = os.path.join(self.path, out_basename + '.rtf')
         nb_db = os.path.join(os.path.dirname(os.path.dirname(__file__)),
                              'db', 'charmm_metal_nonbonded.txt')
         nb_table = loadMetalNonbonded(nb_db)
+        for m in metal_indices:
+            if elements[m].upper() not in nb_table:
+                raise ValueError(f'No CHARMM nonbonded parameters for metal {elements[m]}')
         self._writeRTF(rtf_path, metal_indices, elements, types, nb_table)
 
         # ----- write PRM (BONDS + ANGLES sections, plus NONBONDED for metals) -----
         prm_path = os.path.join(self.path, out_basename + '.prm')
-        self._writePRM(prm_path, list(_groupTerms(bond_params)), list(_groupTerms(angle_params)),
+        self._writePRM(prm_path, bond_params, angle_params,
                        metal_indices, elements, types, nb_table)
 
         self.status = 1
@@ -404,8 +430,6 @@ class FFTKBondedInterface:
             for m in metal_indices:
                 t = types[m]
                 sym = elements[m].upper()
-                if sym not in nb_table:
-                    raise ValueError(f'No CHARMM nonbonded parameters for metal {sym}')
                 eps, rmin2 = nb_table[sym]
                 lines.append('{:<6s}   0.0   {:10.6f}   {:10.6f}\n'.format(
                     t, eps, rmin2))

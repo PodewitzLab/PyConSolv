@@ -2,12 +2,12 @@
 
 ## Repeat the regression suite
 
-Start in a checkout with Python 3.10 or later. These commands exercise the optional PySCF and Packmol tests on Linux. They also build and install a wheel. Without the optional dependencies, pytest reports skips for the corresponding integration checks.
+Start in a checkout with Python 3.10 or later. These commands exercise the optional PySCF, OpenMM and Packmol tests on Linux. They also build and install a wheel. Without the optional dependencies, pytest reports skips for the corresponding integration checks.
 
 ```sh
 python -m venv .venv
 . .venv/bin/activate
-python -m pip install . pytest build pyscf packmol==21.2.3
+python -m pip install '.[openmm]' pytest build pyscf packmol
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python -m pytest -q
 python -m build
 python -m pip install --no-deps --force-reinstall dist/*.whl
@@ -26,8 +26,17 @@ The tests use temporary directories. The original ORCA, MCPB and AMBER data in `
 | Copper acetate dimer, Cu₂(OAc)₄ | Idealized paddlewheel geometry with four acetate bridges | Keep both Cu sites distinct and all eight Cu–O contacts when reducing the 30-atom system to an 18-atom capped model. |
 | Water and Li₂F₂ | Fresh PySCF RHF/6-31G* electrostatic potentials on fixed geometries, fitted by the internal RESP engine | Check total charge, signs and near-equivalence, then evaluate the relative RMS error on 218 independent cube points. Require less than 13% on these fixtures. |
 | Repeated and mixed metals | Synthetic CHARMM types, Hessians and CGenFF streams, real ParmEd and Packmol | Reload dry and solvated PSFs and PDBs. Verify atom identities, force constants, connectivity, charges and box dimensions. |
+| Bridged Pt(II) dimer | Idealized 50-atom model, two independent 14-atom PySCF density-fitted RHF calculations with LANL2DZ/ECP on Pt and 6-31G* on the ligands | Compare site energies and charges, preserve the 24 supplied MM test charges, and verify total charge after cap removal. Separate worker tests use synthetic Hessians and test executables. |
+| Cisplatin in OpenMM | Recorded AMBER files and ORCA reference | Compare minimized geometry and sorted frequencies. Exercise actual minimization, integration and restart file output. |
+| Hydrogen peroxide, n-butane and n-pentane | Fresh rigid RHF/STO-3G peroxide scan, test ligand force fields and known corrections | Exercise periodic fitting, MM energy subtraction, shared coefficients, AMBER and CHARMM exports. |
 
 On the Python 3.12 validation run, the water and Li₂F₂ relative RMS errors were 8.4% and 9.9%. These are regression measurements for the two fixed geometries. They do not establish agreement with Multiwfn or validate transition-metal charges.
+
+### Interpretation of the molecular tests
+
+The platinum dimer tests independence and atom mapping. The two equivalent sites agree to within 0.01 *e* for Pt on the test geometry. Fitted Pt charges are sensitive to the electronic structure model. With LANL2DZ/ECP on Pt, initial RHF calculations with STO-3G on the other atoms gave about −0.37 *e*. Density-fitted RHF with 6-31G* on the other atoms gave about +0.12 *e*. These partial charges should not be used to assign an oxidation state. Validate the choice of basis, cut, embedding and level of theory before using a fit.
+
+For the recorded cisplatin case, OpenMM minimization gave about 0.096 Å aligned RMSD and 180 cm⁻¹ sorted frequency RMSE. The latter is a diagnostic of differences from the QM reference. A separate 20-step CPU run on the 6,251-atom solvated system checked finite energies only. The system needs independent equilibration. The CHARMM dynamics test uses a small water model with test parameters.
 
 ## Before publishing a stable release
 
@@ -43,7 +52,7 @@ pyconsolv cisplatin.xyz --config job.json --resp-engine internal --cpu 4 --memor
 
 Check the optimized geometry and frequencies, the four Pt contacts, independent ligand and ion charges, and the dry and solvated topologies. Verify the generated equilibration runs and inspect the trajectory for distorted coordination. On a larger complex, compare full and capped metal force constants and inspect cap placement. Compare both RESP engines on identical geometries, including an effective core potential case. Repeat a failed frequency job after changing its memory and confirm the optimization is reused.
 
-For CHARMM, use a well-characterized compound with known CGenFF parameters. Check the dry and solvated PSF/PDB pairs against the base topology and the generated parameter additions. Inspect guessed ligand bond orders, CGenFF penalties, metal oxidation states, coordination and the energy of the loaded structure. The current model uses zero-force metal torsions and zero-force placeholders for degenerate linear angles. Symmetry-related metal terms are averaged. A bond-length spread above 0.25 Å or angle spread above 25° for one CHARMM type combination causes an error. This can affect complexes in which the same ligand types form both cis and trans angles. Explicit lone-pair sites are unsupported.
+For CHARMM, use a well-characterized compound with known CGenFF parameters. Check the dry and solvated PSF/PDB pairs against the base topology and the generated parameter additions. Inspect guessed ligand bond orders, CGenFF penalties, metal oxidation states, coordination and the energy of the loaded structure. The current model uses zero-force metal torsions and averages the two perpendicular bending projections for linear angles. Symmetry-related metal terms are averaged. A bond-length spread above 0.25 Å or angle spread above 25° for one CHARMM type combination causes an error. This can affect complexes in which the same ligand types form both cis and trans angles. Explicit lone-pair sites are unsupported.
 
 ### Scope of bug fixes
 

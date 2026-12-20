@@ -158,6 +158,8 @@ class Task:
                 return 0
         if self.conf.restart < 7 and not self.conf.tleap(solvent, box):
             return 0
+        if engine == 'openmm':
+            return 1
         if self.conf.restart < 8 and not self.conf.equilibration(cpu, engine, cart=cart, cartstr=cartstr):
             return 0
         if self.conf.restart < 9 and not self.conf.prepareSimulation(solvent, engine, cart=cart, cartstr=cartstr):

@@ -2,6 +2,7 @@ import os
 import shutil
 import subprocess
 
+from ..misc.regional_jobs import executable_key, file_digest, restore_artifacts, store_artifacts
 from ..utils.colorgen import Color
 
 
@@ -13,6 +14,7 @@ class CGenFFInterface:
 
     def __init__(self, cgenff_path: str = None):
         self.cgenff_path = cgenff_path or shutil.which('cgenff') or 'cgenff'
+        self.cache = None
         self.status = 0
         self.last_str = None
 
@@ -29,17 +31,30 @@ class CGenFFInterface:
         output_dir = output_dir or os.path.dirname(os.path.abspath(mol2_file))
         base = os.path.splitext(os.path.basename(mol2_file))[0]
         str_file = os.path.join(output_dir, base + '.str')
+        self.last_str = None
+        self.status = 0
+        if self.cache:
+            outputs = [base + '.str']
+            key = dict(stage='cgenff', tools=executable_key([self.cgenff_path]),
+                       mol2=file_digest(mol2_file))
+            if restore_artifacts(self.cache, output_dir, outputs, key):
+                self.status = 1
+                self.last_str = str_file
+                print(f'Restored CGenFF stream {base} from cache')
+                return str_file
 
         # CGenFF writes the CHARMM stream to stdout by default (-f for file).
         if os.path.isfile(str_file):
             os.remove(str_file)
         calc = subprocess.run([self.cgenff_path, '-f', os.path.abspath(str_file),
                                os.path.abspath(mol2_file)], cwd=output_dir)
-        if calc.returncode != 0 or not os.path.isfile(str_file):
+        if (calc.returncode != 0 or not os.path.isfile(str_file)
+                or not os.path.getsize(str_file)):
             print(Color.RED + 'CGenFF failed for {}'.format(mol2_file) + Color.END)
-            self.status = 0
             return ''
 
+        if self.cache and self.parseAtomTypes(str_file):
+            store_artifacts(self.cache, output_dir, outputs, key)
         self.status = 1
         self.last_str = str_file
         print('CGenFF parametrization complete: {}'.format(str_file))

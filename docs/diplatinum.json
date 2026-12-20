@@ -1,0 +1,17 @@
+{
+  "fragment_charges": {"PT": 2, "M2": 2, "C": 0, "D": -1, "E": -1, "F": 0, "G": -1, "H": -1, "I": 0},
+  "regions": [
+    {
+      "metals": [37],
+      "charge": 0,
+      "multiplicity": 1,
+      "fragment_charges": {"PT": 2, "B": 0, "C": -1, "D": -1, "E": 0}
+    },
+    {
+      "metals": [44],
+      "charge": 0,
+      "multiplicity": 1,
+      "fragment_charges": {"PT": 2, "B": 0, "C": -1, "D": -1, "E": 0}
+    }
+  ]
+}
