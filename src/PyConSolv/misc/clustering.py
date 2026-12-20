@@ -1,5 +1,10 @@
+import math
+
+from .headless import ask
+
+
 class Cluster:
-    def __init__(self, clustering, engine = 'amber'):
+    def __init__(self, clustering, engine='amber', options=None):
         """
         Class to generate cpptraj input files for clustering
 
@@ -16,6 +21,7 @@ class Cluster:
             - self.hierarchical - template input file for hierarchical clustering
         """
 
+        self.options = options
         self.engine = engine
         if engine == 'gromacs':
             self.suffix = 'xtc'
@@ -85,30 +91,34 @@ run
 """
 
     def createInput(self):
-        inputstr = None
+        def number(key, default=None, cast=int):
+            prompt = f'Enter {key}' + (f' (default {default})' if default is not None else '') + ': '
+            text = ask(self.options, key, prompt, default)
+            if not text and default is not None:
+                return default
+            value = cast(text)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f'{key} must be positive')
+            return value
+
         match self.clustering:
             case 'kmeans':
-                clusters = input('Please enter the number of desired clusters: (default 10)\n') or '10'
-                inputstr = self.kmeans.format(self.suffix, clusters, '{}')
+                args = [number('clusters', 10)]
             case 'dbscan':
-                minpoints = input('Please enter the minimum number of points for a cluster: ()\n')
-                epsilon = input('Please enter the epsilon value: ()\n')
-                kdist = input('Please enter the kdist: ()\n')
-                inputstr = self.dbscan.format(self.suffix, minpoints, epsilon, kdist, '{}')
+                args = [number('minpoints'), number('epsilon', cast=float), number('kdist')]
             case 'dpeaks':
-                epsilon = input('Please enter the epsilon value: ()\n')
-                inputstr = self.dpeaks.format(self.suffix, epsilon, '{}')
-
+                args = [number('epsilon', cast=float)]
             case 'hierarchical':
-                clusters = input('Please enter the number of desired clusters: (default 10)\n') or '10'
-                linkage = input('Please enter the linkage type (linkage, averagelinkage, complete): (Default averagelinkage)\n') or 'averagelinkage'
-                match linkage:
-                    case 'linkage':
-                        inputstr = self.hierarchical.format(self.suffix, clusters, linkage, '{}')
-                    case 'averagelinkage':
-                        inputstr = self.hierarchical.format(self.suffix, clusters, linkage, '{}')
-                    case 'complete':
-                        inputstr = self.hierarchical.format(self.suffix, clusters, linkage, '{}')
-
-        sieve = input('Please enter the value for the frame number sieve: (default 10)\n') or '10'
-        return inputstr.format(sieve)
+                clusters = number('clusters', 10)
+                choices = ('linkage', 'averagelinkage', 'complete')
+                linkage = ask(self.options, 'linkage', f'Enter linkage {choices}: ', 'averagelinkage')
+                linkage = linkage or 'averagelinkage'
+                if linkage not in choices:
+                    raise ValueError(f'Unsupported linkage {linkage}. Choose from {choices}')
+                args = [clusters, linkage]
+            case _:
+                raise ValueError(f'Unknown clustering method: {self.clustering}')
+        template = getattr(self, self.clustering)
+        if self.engine == 'gromacs':
+            template = template.replace('LIG_dry.prmtop', 'LIG_dry.top')
+        return template.format(self.suffix, *args, number('sieve', 10))

@@ -1,17 +1,19 @@
 import os
 import shutil
 import subprocess
-import sys
+import re
+from pathlib import Path
 
 from .clustering import Cluster
+from .headless import ask
 from .solvent import Solvent
-from ..interfaces.calculate import Calculation
+from ..interfaces.calculate import Calculation, orca_executable, terminated_normally
 from ..interfaces.cpptraj import CPPtraj
 from ..utils.colorgen import Color
 
 
 class Analysis:
-    def __init__(self, path: str, alignMask: str = ''):
+    def __init__(self, path: str, alignMask: str = '', memory: int = None, options=None):
         """
         Analyse trajectory created from the PyConSolv simulation
 
@@ -35,6 +37,15 @@ class Analysis:
             - self.orcaqmmmfile = input file for orca qmmmm single point calculations
             - self.qmmm = flag for QM/MM calculation
         """
+        if memory is not None and memory <= 0:
+            raise ValueError('ORCA memory must be positive')
+        self.memory = memory
+        self.options = options
+        if options is not None:
+            allowed = {'clusters', 'sieve', 'linkage', 'epsilon', 'minpoints', 'kdist', 'solvent',
+                       'method', 'atoms', 'multiplicity', 'cpu', 'opt', 'iterations'}
+            if set(options) - allowed:
+                raise ValueError(f'Unknown analysis options: {sorted(set(options) - allowed)}')
         self.pyconsolv = None
         self.solvent = None
         self.cpptraj = CPPtraj()
@@ -133,26 +144,32 @@ quit'''
             :param string name: name of the pdb file for which a calculation shall be performed
         Class variables:
         """
-        command = '{} {} > {}'.format(self.orcapath, self.orcafile, 'orca_sp.out')
         dirname = name.replace('.pdb', '')
-        os.mkdir(dirname)
-        shutil.copyfile(self.orcafile, dirname + '/' + self.orcafile)
+        folder = Path(dirname)
+        folder.mkdir()
+        template = Path(self.orcafile).read_text()
+        if self.memory is not None:
+            directive = f'%maxcore {self.memory}'
+            template, count = re.subn(r'(?im)^[ \t]*%maxcore[ \t]+\d+', directive, template)
+            if not count:
+                template = directive + '\n' + template
+        (folder / 'orca_sp.inp').write_text(template)
         self.convertToXYZ(dirname)
-        shutil.copyfile(dirname + '.xyz', dirname + '/input.xyz')
+        shutil.copyfile(dirname + '.xyz', folder / 'input.xyz')
         if self.qmmm:
-            shutil.copyfile('LIG_solv.ORCAFF.prms', dirname + '/LIG_solv.ORCAFF.prms')
-        os.chdir(dirname)
-        calc = subprocess.run(command, shell=True)
+            shutil.copyfile('LIG_solv.ORCAFF.prms', folder / 'LIG_solv.ORCAFF.prms')
+        output = folder / 'orca_sp.out'
+        with output.open('w') as log:
+            calc = subprocess.run([self.orcapath, 'orca_sp.inp'], cwd=folder, stdout=log,
+                                  stderr=subprocess.STDOUT)
+        if calc.returncode or not terminated_normally(output):
+            raise RuntimeError(f'ORCA failed. Check {output}')
         if opt:
-            energy = None
-            f = open('orca_sp-minimize-ener.csv', 'r')
-            for line in f:
-                energy = line.split()[4].replace(';', '')
-            f.close()
-            self.rank.append([dirname, float(energy)])
+            rows = (folder / 'orca_sp-minimize-ener.csv').read_text().splitlines()
+            energy = rows[-1].split()[4].replace(';', '')
         else:
-            self.rank.append([dirname, float(self.getEnergy())])
-        os.chdir(self.homefolder)
+            energy = self.getEnergy(output)
+        self.rank.append([dirname, float(energy)])
 
     def getReps(self):
         """
@@ -162,10 +179,9 @@ quit'''
 
         Class variables:
         """
-        files = os.listdir(self.homefolder)
-        for file in files:
-            if 'rep.c' in file and '.pdb' in file:
-                self.reps.append(file)
+        self.reps = sorted(f for f in os.listdir(self.homefolder) if re.fullmatch(r'rep\.c\d+\.pdb', f))
+        if not self.reps:
+            raise RuntimeError('No cluster representative PDB files found. Check the cpptraj logs.')
 
     def convertToXYZ(self, basename):
         """
@@ -176,25 +192,24 @@ quit'''
         Class variables:
         """
         data = []
-        f = open(basename + '.pdb', 'r')
-        for line in f:
-            if 'ATOM' in line or 'ATM' in line:
-                l = line.split()
-                atomname = l[2]
-                if len(atomname) > 1 and atomname[1].isdigit() == False:
-                    ln = atomname[0] + atomname[1].lower()
-                else:
-                    ln = atomname[0]
-                data.append(' '.join([ln, l[5], l[6], l[7]]))
-        f.close()
-        w = open(basename + '.xyz', 'w')
-        w.write('{}\n'.format(str(len(data))))
-        w.write('{} converted from pdb\n'.format(basename))
-        for line in data:
-            w.write(line + '\n')
-        w.close()
+        with open(basename + '.pdb') as pdb:
+            for line in pdb:
+                if line[:6].strip() not in ('ATOM', 'HETATM'):
+                    continue
+                # With a chain ID, split() shifts the coordinates by one field.
+                # Fixed columns also work for adjacent negative coordinates.
+                symbol = line[76:78].strip()
+                if not symbol:
+                    label = line[12:16].strip().lstrip('0123456789')
+                    symbol = label[:2] if label[1:2].isalpha() else label[:1]
+                x, y, z = (float(line[i:i+8]) for i in (30, 38, 46))
+                data.append(f'{symbol.capitalize()} {x} {y} {z}\n')
+        if not data:
+            raise ValueError(f'No atoms found in {basename}.pdb')
+        Path(basename + '.xyz').write_text(
+            f'{len(data)}\n{basename} converted from pdb\n' + ''.join(data))
 
-    def getEnergy(self):
+    def getEnergy(self, output='orca_sp.out'):
         """
         Get energy from orca single point calculation output
 
@@ -202,13 +217,13 @@ quit'''
 
         Class variables:
         """
-        f = open('orca_sp.out', 'r')
-        pattern = 'FINAL SINGLE POINT ENERGY  '
-        for line in f:
-            if pattern in line:
-                energy = line.split()[-1]
-                break
-        f.close()
+        energy = None
+        with open(output) as log:
+            for line in log:
+                if 'FINAL SINGLE POINT ENERGY' in line:
+                    energy = line.split()[-1]
+        if energy is None:
+            raise RuntimeError(f'Missing final energy in {output}')
         return energy
 
     def cluster(self, clustering, engine):
@@ -219,14 +234,12 @@ quit'''
             :param string clustering: type of clustering to be performed, for options see ..misc.clustering.py
         Class variables:
         """
-        cluster = Cluster(clustering, engine)
+        cluster = Cluster(clustering, engine, options=self.options)
         runtypes = cluster.runtypes
         if clustering in runtypes:
             print('clustering using {}\n'.format(clustering))
         else:
-            print('clustering method not supported, please choose one of the following:\n')
-            print(' '.join(runtypes) + '\n')
-            return
+            raise ValueError(f'Unsupported clustering method. Choose from {runtypes}')
         basename = 'cluster_{}'.format(clustering)
         inputstring = cluster.createInput()
         self.createInput(inputstring, basename)
@@ -320,23 +333,19 @@ quit'''
 
         Class variables:
         """
-        solv = Solvent()
-        try:
-            f = open('solvent', 'r')
-            for line in f:
-                s = line.replace('\n', '')
-            f.close()
-            self.solvent = solv.solventDict[s]
-        except:
-            s = input('Unable to detect solvent used, please provide the solvent (e.g Water, CH2Cl2, custom):\n')
-        self.solvent = solv.solventDict[s]
+        solvents = Solvent().solventDict
+        solvent = Path('solvent').read_text().strip() if Path('solvent').is_file() else ''
+        if solvent not in solvents:
+            solvent = ask(self.options, 'solvent', 'Please provide the solvent (e.g. Water, CH2Cl2, custom): ')
+        if solvent not in solvents:
+            raise ValueError(f'Unsupported solvent {solvent}')
+        self.solvent = solvents[solvent]
 
     def checkORCAPath(self):
         calc = Calculation(self.path)
         calc.checkpath()
         if calc.status == 0:
-            print("ORCA was not found on your system.\n Aborting...\n")
-            sys.exit()
+            raise FileNotFoundError("ORCA was not found in your PATH")
         else:
             self.orcapath = calc.orcapath
 
@@ -368,20 +377,19 @@ END
         maxIter {}
 end
 
-%maxcore 2000
+%maxcore {}
 %scf
 maxiter 350
 end
 
 * xyzfile 0 {} input.xyz
-'''.format(method, '{' + atoms + '}', cpu, iterations, multiplicity)
+'''.format(method, '{' + atoms + '}', cpu, iterations, self.memory or 2000, multiplicity)
         if opt:
             inputfile = inputfile.replace('!SP', '!L-OPT SP')
         f = open('orca_qmmm.inp', 'w')
         f.write(inputfile)
         f.close()
-        shutil.copyfile('orca_sp.inp', 'orca_sp.inp_bk')
-        shutil.copyfile('orca_qmmm.inp', 'orca_sp.inp')
+        self.orcafile = 'orca_qmmm.inp'
         self.extractSolvatedFrames()
         self.convertFF()
 
@@ -407,9 +415,13 @@ end
         Convert forcefield from amber format to ORCA format
         :return:
         '''
-        command = 'orca_mm -convff -AMBER LIG_solv.prmtop'
-        calc = subprocess.call(command, shell=True)
-        return calc
+        executable = orca_executable('orca_mm')
+        if not executable:
+            raise FileNotFoundError('orca_mm is required for QM/MM analysis')
+        result = subprocess.run([executable, '-convff', '-AMBER', 'LIG_solv.prmtop'])
+        if result.returncode:
+            raise RuntimeError('Failed to convert LIG_solv.prmtop for QM/MM analysis')
+        return result.returncode
 
     def run(self, clustering: object = 'kmeans', nosp: object = False, engine: object = 'amber', qmmm: bool = False):
         """
@@ -422,7 +434,7 @@ end
         """
 
 
-        opt=False
+        opt = False
         self.qmmm = qmmm
         self.pyconsolv = self.checkPyConSolv()
         if self.pyconsolv is False:
@@ -430,7 +442,7 @@ end
                 'This simulation was not created using PyConSolv, but can still be analyzed. Skipping to clustering...\n')
             self.useMask(engine)
             self.align()
-            self.cluster(clustering)
+            self.cluster(clustering, engine)
         else:
             self.getSolvent()
             self.useMask(engine)
@@ -444,29 +456,26 @@ end
             if self.qmmm:
                 print(Color.GREEN +
                     'You have selected to use a QM/MM approach for the single point calculations. Please provide the following information:\n\n' + Color.END)
-                method = input(
-                    'Please enter the method to be used for QM/MM in orca format(e.g. XTB, BP86 def2-SVP D3)')
-                atoms = input(
-                    'Please enter the atoms that you want to include in the QM zone (ORCA format, 0-indexed e.g.: 0:10):')
-                if '-' in atoms:
-                    atoms = atoms.replace('-', ':')
-                multiplicity = input('Please provide the multiplicity of the system:')
-                cpu = input('Number of threads to use for the calculation:')
-                qmmmOpt = input('Do you want to perform a QM/MM optimization? [y/n], default n:')
-                if qmmmOpt == 'y':
-                    iterations = input('Number of iterations for the QM/MM optimization (default 2000): ')
-                    opt = True
-                    self.setupQMMM(method, atoms, cpu, multiplicity, opt=opt, iterations=iterations)
-                else:
-                    opt = False
-                    self.setupQMMM(method, atoms, cpu, multiplicity)
-            if not self.checkORCAFile():
-                print('No calculation template file found, please make sure orca_sp.inp exists in this folder\n')
-                return
+                method = ask(self.options, 'method', 'QM/MM method in ORCA format: ')
+                atoms = ask(self.options, 'atoms', 'QM atoms (0-indexed, e.g. 0:10): ').replace('-', ':')
+                multiplicity = int(ask(self.options, 'multiplicity', 'Multiplicity (default 1): ', 1) or 1)
+                cpu = int(ask(self.options, 'cpu', 'Number of threads (default 8): ', 8) or 8)
+                answer = ask(self.options, 'opt', 'Perform QM/MM optimization? [y/N]: ', False).lower()
+                if answer not in ('', 'true', 'false', 'y', 'n'):
+                    raise ValueError('QM/MM opt must be true or false')
+                opt = answer in ('y', 'true')
+                iterations = 2000
+                if opt:
+                    iterations = int(ask(self.options, 'iterations', 'Iterations (default 2000): ', 2000) or 2000)
+                if min(cpu, multiplicity, iterations) < 1:
+                    raise ValueError('QM/MM cpu, multiplicity and iterations must be positive')
+                self.setupQMMM(method, atoms, cpu, multiplicity, opt=opt, iterations=iterations)
+            if not self.qmmm and not self.checkORCAFile():
+                raise FileNotFoundError('No calculation template. Provide orca_sp.inp in the simulation folder.')
             for rep in self.reps:
                 print('Running calculation for {}'.format(rep))
                 if self.qmmm:
-                    self.Calculation('{}_solv'.format(rep), opt=opt)
+                    self.Calculation(rep.replace('.pdb', '_solv.pdb'), opt=opt)
                 else:
                     self.Calculation(rep)
             self.rankClusters()

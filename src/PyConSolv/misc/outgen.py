@@ -78,42 +78,13 @@ class Faker:
         Class variables:
 
         """
-        f = open(self.path + '/' + self.calc_label + '.hess', 'r')
-        index = 0
-        size = -5
-        hess = []
-        for line in f:
-            if '$hessian' in line:
-                index = -1
-                continue
-            elif index == -1:
-                size = int(line.split()[0])
-            elif index == size + 1 and size > 0:
-                index = 0
-            elif index >= 1:
-                hess.append(line.split()[1:])
-            if "$" in line and size > 0:
-                break
-            if size < 0:
-                index = 0
-            else:
-                index += 1
-        f.close()
-        del hess[-1]
-
-        full_hess = []
-        for i in range(size):
-            tmp = []
-            for j in range(int(len(hess) / size)):
-                tmp = tmp + hess[i + size * j]
-            full_hess.append(tmp)
-
-        lin_hess = []
-        for i in range(size):
-            lin_hess = lin_hess + full_hess[i][:i + 1]
-        self.writeout(lin_hess, 'Cartesian Force Constants                  R   N=         ' + str(
-            int(((size + 1) * size) / 2)) + '\n', factor=1)
-        # return lin_hess
+        from ..interfaces.fftk import parseOrcaHessian
+        hessian = parseOrcaHessian(self.path + '/' + self.calc_label + '.hess')
+        with open(self.path + '/input.xyz') as source:
+            if hessian.shape[0] != 3 * int(source.readline()):
+                raise ValueError('ORCA Hessian size does not match the optimized geometry')
+        lower = hessian[np.tril_indices(len(hessian))]
+        self.writeout(lower, f'Cartesian Force Constants                  R   N=         {len(lower)}\n')
 
     def fakeesp(self):
         ESP_data = []

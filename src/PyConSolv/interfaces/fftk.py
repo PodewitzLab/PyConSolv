@@ -21,7 +21,6 @@ import os
 
 import numpy as np
 
-from ..utils.colorgen import Color
 
 
 HARTREE_TO_KCAL = 627.5094740631  # kcal/mol per Hartree
@@ -43,31 +42,32 @@ def parseOrcaHessian(hess_file: str) -> np.ndarray:
     if not os.path.isfile(hess_file):
         raise FileNotFoundError(hess_file)
 
-    with open(hess_file, 'r') as f:
-        lines = f.readlines()
+    with open(hess_file) as stream:
+        for line in stream:
+            if line.strip() == '$hessian':
+                break
+        else:
+            raise ValueError(f'No $hessian block found in {hess_file}')
 
-    i = 0
-    while i < len(lines) and not lines[i].strip().startswith('$hessian'):
-        i += 1
-    if i >= len(lines):
-        raise ValueError('No $hessian block found in {}'.format(hess_file))
-
-    n = int(lines[i + 1].strip())
-    H = np.zeros((n, n))
-    i += 2
-    col_start = 0
-    while col_start < n:
-        header = lines[i].split()
-        ncols = len(header)
-        i += 1
-        for _ in range(n):
-            parts = lines[i].split()
-            row = int(parts[0])
-            for k, val in enumerate(parts[1:]):
-                H[row, col_start + k] = float(val)
-            i += 1
-        col_start += ncols
-    return H
+        n = int(stream.readline())
+        if n <= 0 or n % 3:
+            raise ValueError(f'Invalid ORCA Hessian dimension {n}')
+        hessian = np.empty((n, n))
+        start = 0
+        while start < n:
+            columns = [int(x) for x in stream.readline().split()]
+            stop = start + len(columns)
+            if not columns or stop > n or columns != list(range(start, stop)):
+                raise ValueError(f'Invalid ORCA Hessian columns in {hess_file}')
+            for row in range(n):
+                parts = stream.readline().split()
+                if len(parts) != len(columns) + 1 or int(parts[0]) != row:
+                    raise ValueError(f'Invalid ORCA Hessian row {row} in {hess_file}')
+                hessian[row, start:stop] = parts[1:]
+            start = stop
+    if not np.isfinite(hessian).all():
+        raise ValueError('Nonfinite values in ORCA Hessian')
+    return hessian
 
 
 # ---------------------------------------------------------------------------
@@ -161,6 +161,24 @@ def metalAtomType(element: str) -> str:
     return ('M' + sym)[:4]
 
 
+def metalTypes(elements, metal_indices):
+    """Distinguish multiple centers of one element in parameter lookups."""
+    counts = {}
+    types = {}
+    for ordinal, i in enumerate(metal_indices, 1):
+        base = metalAtomType(elements[i])
+        counts[base] = counts.get(base, 0) + 1
+        if counts[base] == 1:
+            types[i] = base
+        elif counts[base] <= 9:
+            types[i] = f'{base}{counts[base]}'
+        else:
+            # Z followed by a hexadecimal metal index fits a four-column
+            # residue name and cannot collide with the normal M prefix.
+            types[i] = f'Z{ordinal:03X}'
+    return types
+
+
 # ---------------------------------------------------------------------------
 # Metal non-bonded lookup
 # ---------------------------------------------------------------------------
@@ -192,6 +210,28 @@ def loadMetalNonbonded(db_path: str) -> dict:
 # ---------------------------------------------------------------------------
 # FFTKBondedInterface
 # ---------------------------------------------------------------------------
+
+def _groupTerms(terms):
+    """Emit one CHARMM parameter per unique ordered or reversed type tuple.
+
+    For symmetry-equivalent terms, average the harmonic potentials. Reject
+    strongly different geometries (e.g. cis and trans at the same metal)
+    instead of allowing the last PRM record to override all other sites.
+    """
+    grouped = {}
+    for *types, force, equilibrium in terms:
+        key = min(tuple(types), tuple(reversed(types)))
+        grouped.setdefault(key, []).append((force, equilibrium))
+    for key, values in grouped.items():
+        forces, targets = np.asarray(values).T
+        if not np.isfinite(values).all():
+            raise ValueError(f'Invalid CHARMM parameters for {key}')
+        # Geometric sanity checks on the spread in angstroms or degrees.
+        if np.ptp(targets) > (0.25 if len(key) == 2 else 25.0):
+            raise ValueError(f'Incompatible geometries for {key}. Distinct ligand atom types are needed.')
+        weights = forces if forces.sum() else None
+        yield (*key, forces.mean(), np.average(targets, weights=weights))
+
 
 class FFTKBondedInterface:
     """Seminario-based bonded parameter derivation for CHARMM36.
@@ -258,15 +298,12 @@ class FFTKBondedInterface:
         penalties = penalties or {}
         metal_set = set(metal_indices)
 
-        # Convert coords to Bohr for compatibility with Hessian units.
-        coords_bohr = xyz_coords_ang / BOHR_TO_ANG
-        # We implement Seminario with coords in Angstroms *and* convert the
-        # Hessian conversion factor at the end. Pass coords_ang through.
-
-        # Override atom types for metals with Mxx convention.
+        n = len(elements)
+        if hessian.shape != (3*n, 3*n) or not np.isfinite(hessian).all():
+            raise ValueError('Hessian size or values do not match the CHARMM geometry')
         types = list(atom_types)
-        for m in metal_indices:
-            types[m] = metalAtomType(elements[m])
+        for m, name in metalTypes(elements, metal_indices).items():
+            types[m] = name
 
         # ----- derive bond parameters -----
         bond_params = []  # list of (type_i, type_j, Kb, b0)
@@ -293,7 +330,7 @@ class FFTKBondedInterface:
 
         # ----- write PRM (BONDS + ANGLES sections, plus NONBONDED for metals) -----
         prm_path = os.path.join(self.path, out_basename + '.prm')
-        self._writePRM(prm_path, bond_params, angle_params,
+        self._writePRM(prm_path, list(_groupTerms(bond_params)), list(_groupTerms(angle_params)),
                        metal_indices, elements, types, nb_table)
 
         self.status = 1
@@ -359,18 +396,7 @@ class FFTKBondedInterface:
                     ti, tj, tk, Kth, th0))
             lines.append('\n')
 
-        # Soft dihedral stubs for any torsion crossing a metal:
-        # CHARMM lookups happen by type, so emit a wildcard around metal types.
-        # We don't know the full dihedral set at this stage; charmm_builder
-        # will fall back to CGenFF types for non-metal torsions.
         seen_metal_types = sorted({types[m] for m in metal_indices})
-        if seen_metal_types:
-            lines.append('DIHEDRALS\n')
-            lines.append('!wildcard soft torsions around metal centers\n')
-            for mt in seen_metal_types:
-                lines.append('X      {:<6s} X      X      0.0    1    0.0\n'.format(mt))
-            lines.append('\n')
-
         # NONBONDED entries for metals, from the lookup table.
         if seen_metal_types:
             lines.append('NONBONDED\n')
@@ -379,13 +405,8 @@ class FFTKBondedInterface:
                 t = types[m]
                 sym = elements[m].upper()
                 if sym not in nb_table:
-                    print(Color.YELLOW + 'No CHARMM NONBONDED entry for {}; '
-                                          'using generic 0.0 / 2.0. Expand '
-                                          'db/charmm_metal_nonbonded.txt.'.format(sym)
-                          + Color.END)
-                    eps, rmin2 = 0.0, 2.0
-                else:
-                    eps, rmin2 = nb_table[sym]
+                    raise ValueError(f'No CHARMM nonbonded parameters for metal {sym}')
+                eps, rmin2 = nb_table[sym]
                 lines.append('{:<6s}   0.0   {:10.6f}   {:10.6f}\n'.format(
                     t, eps, rmin2))
             lines.append('\n')
@@ -399,18 +420,6 @@ class FFTKBondedInterface:
 # Minimal element -> mass table for MASS lines
 # ---------------------------------------------------------------------------
 
-_ATOMIC_MASSES = {
-    'H': 1.00800, 'C': 12.0107, 'N': 14.00700, 'O': 15.99900,
-    'F': 18.99800, 'P': 30.97400, 'S': 32.06000, 'CL': 35.45300,
-    'BR': 79.90400, 'I': 126.90400,
-    'NA': 22.98977, 'MG': 24.30500, 'K': 39.09830, 'CA': 40.07800,
-    'MN': 54.93805, 'FE': 55.84500, 'CO': 58.93320, 'NI': 58.69340,
-    'CU': 63.54600, 'ZN': 65.38000,
-    'RU': 101.07000, 'RH': 102.90550, 'PD': 106.42000, 'AG': 107.86820,
-    'IR': 192.21700, 'PT': 195.08400, 'AU': 196.96657, 'HG': 200.59200,
-    'W': 183.84000, 'MO': 95.95000, 'RE': 186.20700,
-}
-
-
 def _elementMass(element: str) -> float:
-    return _ATOMIC_MASSES.get(element.strip().upper(), 0.0)
+    from parmed.periodic_table import Mass
+    return Mass[element.strip().capitalize()]

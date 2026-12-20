@@ -59,17 +59,15 @@ class TestCGenFF(unittest.TestCase):
             mol2 = write(os.path.join(d, 'x.mol2'), 'dummy')
             iface = CGenFFInterface(cgenff_path='cgenff')
             with mock.patch('subprocess.run') as run:
-                run.return_value = mock.Mock(returncode=0)
-                # fabricate the expected output
-                with open(os.path.join(d, 'x.str'), 'w') as f:
-                    f.write(SAMPLE_STR)
+                def generate(command, **kwargs):
+                    write(command[2], SAMPLE_STR)
+                    return mock.Mock(returncode=0)
+                run.side_effect = generate
                 out = iface.parametrize(mol2, output_dir=d)
             self.assertTrue(out.endswith('x.str'))
             self.assertEqual(iface.status, 1)
             # command contained both input and output paths
-            called = run.call_args[0][0][0]
-            self.assertIn('x.mol2', called)
-            self.assertIn('x.str', called)
+            self.assertEqual(run.call_args.args[0], ['cgenff', '-f', out, mol2])
 
     def test_parametrize_failure(self):
         with TempDir() as d:

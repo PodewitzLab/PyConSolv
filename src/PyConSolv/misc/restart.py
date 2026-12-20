@@ -16,6 +16,8 @@ class RestartFile:
     def getstate(self) -> int:
         f = open(self.restart, 'r')
         for line in f:
+            if not line.strip():
+                continue
             match line.split()[0]:
                 case 'setup':
                     self.state = 1

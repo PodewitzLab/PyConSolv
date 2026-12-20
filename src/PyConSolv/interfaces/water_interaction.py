@@ -97,9 +97,11 @@ class WaterInteractionCharges:
         """Run ORCA on inp_path; return the .out path, empty on failure."""
         out_path = inp_path[:-4] + '.out' if inp_path.endswith('.inp') \
                     else inp_path + '.out'
-        cmd = '{} {} > {}'.format(self.orca_cmd, inp_path, out_path)
-        calc = subprocess.run([cmd], shell=True, cwd=self.workdir)
-        if calc.returncode != 0:
+        from .calculate import terminated_normally
+        with open(out_path, 'w') as output:
+            calc = subprocess.run([self.orca_cmd, os.path.abspath(inp_path)],
+                                  stdout=output, cwd=self.workdir)
+        if calc.returncode != 0 or not terminated_normally(out_path):
             print(Color.RED + 'ORCA failed for {}'.format(inp_path) + Color.END)
             return ''
         return out_path

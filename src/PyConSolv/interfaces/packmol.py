@@ -101,21 +101,26 @@ class PackmolInterface:
         added separately as a fixed structure at the origin.
         box: (xmin, ymin, zmin, xmax, ymax, zmax)
         """
+        def filename(path):
+            path = os.fspath(path)
+            if any(c in path for c in ('"', '\n', '\r')):
+                raise ValueError(f'Unsupported Packmol path: {path!r}')
+            return f'"{path}"' if any(c.isspace() for c in path) else path
+
         lines = [
             'tolerance {}'.format(tolerance),
             'filetype pdb',
-            'output {}'.format(output_pdb),
+            'output {}'.format(filename(output_pdb)),
             '',
-            'structure {}'.format(solute_pdb),
+            'structure {}'.format(filename(solute_pdb)),
             '  number 1',
             '  fixed 0. 0. 0. 0. 0. 0.',
-            '  centerofmass',
             'end structure',
             '',
         ]
         for comp in components:
             lines += [
-                'structure {}'.format(comp['pdb']),
+                'structure {}'.format(filename(comp['pdb'])),
                 '  number {}'.format(comp['count']),
                 '  inside box {:.3f} {:.3f} {:.3f} {:.3f} {:.3f} {:.3f}'.format(*box),
                 'end structure',
@@ -128,8 +133,9 @@ class PackmolInterface:
         script_path = os.path.join(workdir, script_name)
         with open(script_path, 'w') as f:
             f.write(script)
-        cmd = '{} < {} > packmol.log'.format(self.packmol_cmd, script_name)
-        calc = subprocess.run([cmd], shell=True, cwd=workdir)
+        with open(script_path) as inp, open(os.path.join(workdir, 'packmol.log'), 'w') as log:
+            calc = subprocess.run([self.packmol_cmd], stdin=inp, stdout=log,
+                                  stderr=subprocess.STDOUT, cwd=workdir)
         if calc.returncode != 0:
             print(Color.RED + 'Packmol failed (see packmol.log)' + Color.END)
             self.status = 0
@@ -142,7 +148,8 @@ class PackmolInterface:
                  solvent_name: str = 'water',
                  ion_pdbs: list = None,
                  ion_concentration: float = 0.0,
-                 output_pdb: str = 'solvated.pdb') -> str:
+                 output_pdb: str = 'solvated.pdb',
+                 solute_charge: int = 0) -> str:
         """High-level entry point.
 
         solvent_pdbs: list of single-molecule PDB paths (mixtures allowed)
@@ -150,6 +157,7 @@ class PackmolInterface:
         Returns absolute path to the packed PDB, or '' on failure.
         """
         box = self.boxDimensions(solute_pdb, padding)
+        self.box = [box[i+3] - box[i] for i in range(3)] + [90.0] * 3
         volume = (box[3] - box[0]) * (box[4] - box[1]) * (box[5] - box[2])
 
         props = SOLVENT_PROPERTIES.get(solvent_name.lower(),
@@ -159,13 +167,24 @@ class PackmolInterface:
         per_component = max(1, n_solvent // max(1, len(solvent_pdbs)))
 
         components = [{'pdb': pdb, 'count': per_component} for pdb in solvent_pdbs]
-        if ion_pdbs and ion_concentration > 0:
+        if ion_pdbs and (ion_concentration > 0 or solute_charge):
             n_ions = self.ionCount(volume, ion_concentration)
-            for ion_pdb in ion_pdbs:
-                components.append({'pdb': ion_pdb, 'count': n_ions})
+            for ion_pdb, sign in zip(ion_pdbs, (1, -1)):
+                count = n_ions + max(0, -sign * solute_charge)
+                if count:
+                    components.append({'pdb': ion_pdb, 'count': count})
 
         output_abs = os.path.join(workdir, output_pdb)
-        script = self.generateScript(solute_pdb, components, box, output_abs)
+        # Packmol 100 tokenizes quoted absolute paths at spaces. Use paths
+        # relative to the subprocess cwd so job directory names remain safe.
+        relative = [dict(c, pdb=os.path.relpath(c['pdb'], workdir)) for c in components]
+        script = self.generateScript(os.path.relpath(solute_pdb, workdir), relative,
+                                     box, os.path.relpath(output_abs, workdir))
+        if os.path.exists(output_abs):
+            if any(os.path.samefile(output_abs, source)
+                   for source in [solute_pdb, *solvent_pdbs, *(ion_pdbs or [])]):
+                raise ValueError('Packmol output would overwrite an input')
+            os.remove(output_abs)
         if not self.execute(script, workdir):
             return ''
         return output_abs if os.path.isfile(output_abs) else ''

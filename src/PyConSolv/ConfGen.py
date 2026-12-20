@@ -1,6 +1,11 @@
 import shutil
 import os
-from tkinter import *
+import json
+from functools import wraps
+from pathlib import Path
+
+from . import __version__
+from .misc.headless import ask, write_charges
 import numpy as np
 
 from .interfaces.cpptraj import CPPtraj
@@ -25,16 +30,19 @@ from .misc.filestructure import Setup
 from .misc.inputparser import XYZ
 from .interfaces.multiWFN import MultiWfnInterface
 from .misc.outgen import Faker
-from .misc.ui import GUI
 from .misc.restart import RestartFile
-from .utils.copier import Copier
 
 
-def printlog(message, file):
-    print(message)
-    f = open(file)
-    f.write(message)
-    f.close()
+def restore_directory(function):
+    """Legacy AMBER wrappers change cwd. Restore the caller's directory on all exits."""
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        original = os.getcwd()
+        try:
+            return function(*args, **kwargs)
+        finally:
+            os.chdir(original)
+    return wrapped
 
 
 def error(step):
@@ -84,8 +92,6 @@ class PyConSolv:
         - self.solventsImplemented - list of supported solvents
         - self.refrac - refractive index of custom solvent
         - self.epsilon - permittivity of custom solvent
-        - self.addSolvent - if true, the optimized and parametrized custom solvent will be stored
-        - self.solventAbb - abbreviation for new solvent
         - self.solventParamPath - path to location of solvent XYZ file
         - self.solventPath - path to pre-parametrized solvents
         - self.counterIon - counterion to be used
@@ -97,7 +103,13 @@ class PyConSolv:
         - self.map - map of atom id mapping to original file
     """
 
-    def __init__(self, path):
+    def __init__(self, path, resp_engine='multiwfn', headless=None):
+        if resp_engine not in ('multiwfn', 'internal'):
+            raise ValueError(f'Unsupported RESP engine: {resp_engine}')
+        self.resp_engine = resp_engine
+        self.headless = headless
+        self.charge = 0
+        self.fragment_full = False
         self.engine = None
         self.MDEngine = None
         self.parameterChecker = None
@@ -106,28 +118,14 @@ class PyConSolv:
         self.refrac = None
         self.epsilon = None
         self.solventParamPath = None
-        self.version = '1.0.7'
-        self.metals = ['LI', 'BE', 'NA', 'MG', 'AL', 'SI', 'K', 'CA', 'SC', 'TI', 'V', 'CR', 'MN', 'FE',
-                       'CO', 'NI', 'CU', 'ZN',
-                       'GA', 'GE', 'AS', 'SE', 'BR', 'RB', 'SR', 'Y', 'ZR', 'NB', 'MO', 'TC', 'RU', 'RH', 'PD', 'AG',
-                       'CD', 'IN', 'SN', 'SB',
-                       'TE', 'CS', 'BA', 'LA', 'CE', 'PR', 'ND', 'PM', 'SM', 'EU', 'GD', 'TB', 'DY', 'HO', 'ER',
-                       'TM', 'YB', 'YB', 'LU', 'HF',
-                       'TA', 'W', 'RE', 'OS', 'IR', 'PT', 'AU', 'HG', 'TL', 'PB', 'BI', 'PO', 'AT', 'FR', 'RA', 'AC',
-                       'TH', 'PA', 'U', 'NP',
-                       'PU', 'AM', 'CM', 'BK', 'CF', 'ES', 'FM', 'MD', 'NO',
-                       'LR']
-        self.hasMetal = None
+        self.version = __version__
+        self.hasMetal = False
         self.restarter = None
         self.path = path
-        self.inputFile = path.split('/')[-1]
         self.inputpath = '/'.join(path.split('/')[:-1])
-        if self.inputFile != 'input.xyz':
-            print('Copying {} to input.xyz\n'.format(self.inputFile))
-            shutil.copyfile(self.path,self.inputpath + '/input.xyz')
-            self.inputFile = 'input.xyz'
-        if '.xyz' not in self.inputFile:
-            error('Initialization... make sure the input is an xyz file')
+        if not path.lower().endswith('.xyz'):
+            raise ValueError('Expected an XYZ file')
+        self.inputFile = 'input.xyz'
         self.status = 0
         self.restart = 0
         self.db_file = os.path.split(__file__)[0] + '/db/atom-radius.txt'
@@ -145,8 +143,6 @@ class PyConSolv:
                                     'THF', 'Toluene', 'custom']
         self.watermodels = ['Water', 'WaterOPC', 'WaterTIP4PEW']
         self.metalCheck()
-        self.addSolvent = False
-        self.solventAbb = ''
         self.boxsize = 20
         self.bondsRT = []
         self.strenghtRT = []
@@ -187,97 +183,72 @@ class PyConSolv:
             self.restarter = RestartFile(self.inputpath)
             self.restart = self.restarter.getstate()
             print(Color.PURPLE + 'Restart file found!\n' + Color.END)
-            os.remove(self.inputpath + '/pyconsolv.restart')
+            if not self.restart:
+                raise ValueError('Invalid pyconsolv.restart, check the last completed step')
 
-    def prepareSolvent(self, method, basis, dsp, cpu):
-        print('You have selected a custom solvent, please input the path to the solvent xyz file:\n')
-        self.solventParamPath = os.path.abspath(input())
+    def prepareSolvent(self, method, basis, dsp, cpu, memory):
+        settings = self.headless
+        saved = (settings or {}).get('load_solvent')
+        if saved:
+            directory = Path(saved)
+            info = json.loads((directory / 'solvent.json').read_text())
+            self.epsilon, self.refrac = info['epsilon'], info['refrac']
+        else:
+            self.solventParamPath = os.path.abspath(ask(settings, 'solvent_xyz', 'Custom solvent XYZ path: '))
+            self.epsilon = ask(settings, 'epsilon', 'Solvent dielectric constant: ')
+            self.refrac = ask(settings, 'refrac', 'Solvent refractive index: ')
+            directory = Path(self.solventParamPath).parent / 'SLV_param'
+        self.epsilon, self.refrac = float(self.epsilon), float(self.refrac)
+        if not all(np.isfinite(v) and v > 0 for v in (self.epsilon, self.refrac)):
+            raise ValueError('Solvent dielectric constant and refractive index must be positive')
+        self.solventCPCM = f'%CPCM EPSILON {self.epsilon}\n REFRAC {self.refrac}\nEND'
+        if not saved:
+            self.solventParam = solventParametrizer(self.solventParamPath)
+            self.solventParam.run(method, basis, dsp, cpu, self.solventCPCM, 0,
+                                  memory=memory, resp_engine=self.resp_engine)
+            destination = ask(settings, 'save_solvent',
+                              'Save reusable solvent parameters in a new directory (blank to skip): ', '')
+            if destination and not self.restart:
+                output = Path(destination)
+                output.mkdir(parents=True, exist_ok=False)
+                for name in ('SLV.mol2', 'SLV.frcmod'):
+                    shutil.copyfile(directory / name, output / name)
+                (output / 'solvent.json').write_text(json.dumps(
+                    {'epsilon': self.epsilon, 'refrac': self.refrac}))
+        self.solvent_dir = directory
 
-        print('Please enter the epsilon value for your custom solvent:\n')
-        self.epsilon = input()
-
-        print('Please enter the refractive index value for your custom solvent:\n')
-        self.refrac = input()
-
-        # print('Do you want to add this custom solvent to the list of available solvents?[y/n]\n')
-        # add = str(input())
-        # while add.lower() not in ['y','n']:
-        #     print('Type "y" if you want to add this custom solvent to the list of available solvents or "n" if not:')
-        #     add = str(input())
-        # if add.lower() == 'y':
-        #     self.addSolvent = True
-        #     print('Give this solvent a unique abbreviations consisting of exactly 3 characters:\n')
-        #     abb = str(input())
-        #     while len(abb) != 3:
-        #         print('It is mandatory to give exactly 3 characters! If you changed your mind please enter "quit"')
-        #         abb=str(input())
-        #         if abb.lower() == "quit":
-        #             self.addSolvent = False
-        #             print('Solvent files will not be added to pyConSolv!')
-        #             break
-        #     self.solventAbb = abb
-        #     print('You chose {} as abbreviation!'.format(self.solventAbb))
-
-        print(Color.GREEN + '''
-
-        ###################
-        Starting solvent parametrization in:
-        {}
-        ####################
-
-        '''.format('/'.join(self.solventParamPath.split('/')[:-1]) + '/solv_param') + Color.END)
-        self.solventParam = solventParametrizer(self.solventParamPath)
-        self.solventCPCM = '''
-
-        %CPCM       EPSILON      {}
-                    REFRAC       {}
-        END
-        '''.format(self.epsilon, self.refrac)
-        self.solventParam.run(method, basis, dsp, cpu, self.solventCPCM, 0)
-
-    def prepareCounterion(self, method, basis, dsp, cpu, charge, cpcm):
-
-        answered = False
-        while not answered:
-            answer = input('You system is charged, would you like to select an appropriate counterion? \n y/n: ')
-            if answer == 'y':
-                print('Please choose one of the following counterions:\n')
-                print(', '.join(self.counterIonsImplemented) + '\n')
-                while not answered:
-                    ion = input()
-                    if ion not in self.counterIonsImplemented:
-                        print('Selected ion not supported, try again...\n')
-                    else:
-                        print('Please enter the number of counterions to be used:\n')
-                        amount = int(input())
-                        answered = True
-                        f = open(self.inputpath + '/counterion', 'w')
-                        f.write('{} {}'.format(ion, amount))
-                        f.close()
-            elif answer == 'n':
-                ion = ''
-                answered = True
-            else:
-                print('Wrong input, try again\n')
-
-
+    def prepareCounterion(self, method, basis, dsp, cpu, charge, cpcm, memory):
+        settings = self.headless
+        filename = Path(self.inputpath) / 'counterion'
+        if self.restart and filename.exists():
+            ion, count = filename.read_text().split()
+            amount = int(count)
+        elif settings is not None:
+            ion = settings.get('counterion')
+            if not ion:
+                return
+            amount = settings.get('counterion_count')
+        else:
+            if input('Select a counterion? [y/N] ').lower() != 'y':
+                return
+            print(', '.join(self.counterIonsImplemented))
+            ion = input('Counterion: ')
+            amount = int(input('Number of counterions: '))
+        if ion not in self.counterIonsImplemented or type(amount) is not int or amount <= 0:
+            raise ValueError('Provide a supported counterion and positive integer counterion_count')
         if ion == 'custom':
-            print('You have chosen a custom counterion for your system, which needs to be parametrized\n' +
-                  'Please provide a path to the location of an XYZ file containing your ion\n')
-            self.ionParamPath = input()
-            chargeIon = input('Please enter the charge for your ion: \n')
+            self.ionParamPath = os.path.abspath(ask(settings, 'ion_xyz', 'Custom counterion XYZ path: '))
+            chargeIon = int(ask(settings, 'ion_charge', 'Counterion charge: '))
             cIon = counterionParametrizer(self.ionParamPath)
-            if cpcm == 'custom':
-                cIon.run(method, basis, dsp, cpu, self.solventCPCM, int(chargeIon))
-            else:
-                cIon.run(method, basis, dsp, cpu, cpcm, int(chargeIon))
+            cIon.run(method, basis, dsp, cpu, self.solventCPCM if cpcm == 'custom' else cpcm,
+                     chargeIon, memory=memory, resp_engine=self.resp_engine)
         self.counterIon = ion
-
-
+        self.counterion_count = amount
+        filename.write_text(f'{ion} {amount}\n')
 
     def setup(self, charge: int = 0, method: str = 'PBE0', basis: str = 'def2-SVP', dsp: str = 'D4',
-              cpcm: str = 'Water', cpu: int = 12, multiplicity: int = 1, memory: int = 3000,
-              opt: bool = True, customOrcaInput: str = None) -> int:
+              cpcm: str = 'Water', cpu: int = 12, multiplicity: int = 1, memory: int = 2000,
+              opt: bool = True, customOrcaInput: str = None, prepare_ions: bool = True) -> int:
         """
         Run setup for creating the appropriate folders and parse XYZ file
 
@@ -295,8 +266,14 @@ class PyConSolv:
 
         Class variables:
         """
+        self.charge = charge
+        overwrite = None if self.headless is None else self.headless.get('overwrite', False)
+        if not self.restart and overwrite is False:
+            for folder in ('orca_calculations', 'MCPB_setup', 'equilibration', 'simulation'):
+                if (Path(self.inputpath) / folder).exists():
+                    raise FileExistsError(f'{folder} already exists. Use a clean job directory or restart.')
         if cpcm == 'custom':
-            self.prepareSolvent(method, basis, dsp, cpu)
+            self.prepareSolvent(method, basis, dsp, cpu, memory)
         if cpcm not in self.solventsImplemented:
             print(Color.RED + 'Selected solvent is not yet implemented\n' + Color.END)
             return 0
@@ -305,15 +282,20 @@ class PyConSolv:
         else:
             cpcmname = cpcm
 
-        if charge != 0:
-            if not os.path.exists(self.inputpath+'/counterion'):
-                self.prepareCounterion(method, basis, dsp, cpu, charge, cpcmname)
+        if charge != 0 and prepare_ions:
+            self.prepareCounterion(method, basis, dsp, cpu, charge, cpcmname, memory)
 
         if self.restart == 0:
+            target = Path(self.inputpath) / 'input.xyz'
+            if Path(self.path) != target:
+                if target.exists() and overwrite is False and target.read_bytes() != Path(self.path).read_bytes():
+                    raise FileExistsError('Refusing to overwrite an unrelated input.xyz')
+                shutil.copyfile(self.path, target)
             self.xyz = XYZ(self.db_file, self.db_metal_file)
             self.xyz.prepareInput(self.inputpath + '/input.xyz')
             self.xyz = None
-            setup = Setup(self.inputpath + '/' + self.inputFile, charge=charge, multi=multiplicity, memory=memory, opt=opt)
+            setup = Setup(self.inputpath + '/' + self.inputFile, charge=charge, multi=multiplicity, memory=memory, opt=opt,
+                          overwrite=overwrite, resp_engine=self.resp_engine)
             if customOrcaInput:
                 setup.orca_inp = customOrcaInput
             setup.Method(method, basis, dsp, cpcmname, cpu, self.epsilon, self.refrac)
@@ -323,10 +305,8 @@ class PyConSolv:
                 return 0
 
         if cpcmname == 'custom':
-            shutil.copyfile('/'.join(self.solventParamPath.split('/')[:-1]) + '/SLV_param/SLV.frcmod',
-                            self.MCPB + '/SLV.frcmod')
-            shutil.copyfile('/'.join(self.solventParamPath.split('/')[:-1]) + '/SLV_param/SLV.mol2',
-                            self.MCPB + '/SLV.mol2')
+            for name in ('SLV.mol2', 'SLV.frcmod'):
+                shutil.copyfile(self.solvent_dir / name, Path(self.MCPB) / name)
         else:
             solvent = Solvent()
             solvname = solvent.solventDict[cpcmname]
@@ -387,14 +367,12 @@ class PyConSolv:
         do_freq = self.hasMetal if freq is None else freq
 
         calculation = Calculation(self.inputpath + '/orca_calculations')
-        if do_freq:
-            self.status = calculation.run(opt = opt)
-        else:
-            self.status = calculation.run(freq=False, opt = opt)
-            shutil.copyfile(self.inputpath + '/orca_calculations/opt/orca_opt.xyz', self.inputpath + '/MCPB_setup/input.xyz')
+        self.status = calculation.run(freq=do_freq, opt=opt, resume=self.restart == 1)
         if self.status == 0:
             error('ORCA Calculations')
             return 0
+        if not do_freq:
+            shutil.copyfile(self.inputpath + '/orca_calculations/opt/orca_opt.xyz', self.MCPB + '/input.xyz')
 
         print(Color.GREEN + 'ORCA Calculations complete, moving on to MCPB setup...' + Color.END)
         self.restarter.write('orca')
@@ -415,19 +393,21 @@ class PyConSolv:
         pdbs = self.xyz.filenames
 
         print('The following pdb files were created: \n {}\n'.format(' '.join(pdbs)))
-        print('Please enter fragment charges:\n')
-
-        # get charges from user
-        window = Tk()
-        window.title('Fragment charge assignment')
-        start = GUI(window, self.MCPB, pdbs)
-        window.mainloop()
-        window.destroy()
+        if self.headless is not None:
+            write_charges(self.MCPB, pdbs, self.headless.get('fragment_charges', {}), self.charge)
+        else:
+            from tkinter import Tk
+            from .misc.ui import GUI
+            window = Tk()
+            window.title('Fragment charge assignment')
+            GUI(window, self.MCPB, pdbs)
+            window.mainloop()
+            window.destroy()
 
         # create mol2 files and run antechamber
         self.xyz.writeMol2Files()
         antechamberFiles = self.xyz.molNotCreated
-        ligands = np.array(self.xyz.ligands)
+        ligands = self.xyz.ligands
         self.amber = amberInterface(self.MCPB)
         for filename in antechamberFiles:
             self.status = self.amber.antechamber(*filename)
@@ -449,45 +429,51 @@ class PyConSolv:
             self.xyz.writeConnections(self.MCPB)  # write out connections file
             # Pass all metal names to support multi-metal complexes
             metal_names = [m[1] for m in metals]
-            self.amber.inputFileGenerator(metal_names, ligands[:, 1])
+            self.amber.inputFileGenerator(metal_names, [lig[1] for lig in ligands])
             self.restarter.write('frcmod')
             return 1
 
         else:  # if no metal, proceed with tleap, presumes only 1 ligand
-            # os.chdir(self.inputpath + '/equilibration/')
-            print(antechamberFiles)
-            shutil.copyfile(self.MCPB + '/' + str(antechamberFiles[0][0]) + '.mol2',
-                            self.MCPB + '/LIG.mol2')
-            shutil.copyfile(self.MCPB + '/' + antechamberFiles[0][0] + '.frcmod',
-                            self.MCPB + '/LIG.frcmod')
+            if not ligands:
+                raise ValueError('No ligand found for AMBER parametrization')
+            for ext in ('.mol2', '.frcmod'):
+                shutil.copyfile(self.MCPB + '/' + ligands[0][1] + ext, self.MCPB + '/LIG' + ext)
             self.amber.tleapNoMetalSolv(self.MCPB)
             self.restarter.write('frcmod')
             return 1
 
+    def _runRESP(self, directory, orcaname, cores):
+        if self.resp_engine == 'internal':
+            from .interfaces.resp import fit_orca_resp
+            fit_orca_resp(directory, orcaname, self.charge)
+        elif not MultiWfnInterface(directory, orcaname=orcaname).run(cores):
+            raise RuntimeError(f'Multiwfn RESP calculation failed for {orcaname}')
+        folder = Path(directory)
+        geometry = folder / ('input.xyz' if orcaname == 'orca_freq' else 'orca_opt.xyz')
+        expected = [line.split()[0].upper() for line in geometry.read_text().splitlines()[2:] if line.strip()]
+        charges = (folder / (orcaname + '.molden.chg')).read_text().splitlines()
+        records = [line.split() for line in charges if line.strip()]
+        if not records or any(len(row) < 5 for row in records) or [r[0].upper() for r in records] != expected:
+            raise ValueError('RESP atom order does not match the ORCA geometry')
+        values = [float(row[-1]) for row in records]
+        if not np.isfinite(values).all() or abs(sum(values) - self.charge) > 0.01:
+            raise ValueError('RESP charges do not match the requested molecular charge')
+        return 1
+
     def multiwfn(self, cores: int) -> int:
-        """
-        Run Multiwfn charge calculations
-
-        Parameters:
-            :param int cores: number of cpu cores for Multiwfn
-
-        Class variables:
-        """
+        """Fit charges using the selected engine, retaining the legacy restart key."""
         self.restarter.write('frcmod')
-        print(Color.GREEN + 'Fragments have been prepared, running MultiWfn task...\n\n' + Color.END)
+        print(f'Running RESP with {self.resp_engine}...')
         if self.xyz is None:
             self.xyz = XYZ(self.db_file, self.db_metal_file)
             self.xyz.hasMetal = self.hasMetal
             self.xyz.readFilenames(self.MCPB)
         if not self.hasMetal:
-            print('filenames')
-            print(self.xyz.filenames)
             residues = []
             for elem in self.xyz.filenames:
                 residues.append(elem.replace('.pdb','').replace('\n',''))
 
-            multiwfn = MultiWfnInterface(self.inputpath + '/orca_calculations/opt/', orcaname='orca_opt')
-            self.status = multiwfn.run(cores)
+            self.status = self._runRESP(self.inputpath + '/orca_calculations/opt/', 'orca_opt', cores)
             self.xyz.hasMetal = False
             self.xyz.readRESP(self.inputpath + '/orca_calculations/')
             chargeChanger = ChargeChanger()
@@ -504,20 +490,13 @@ class PyConSolv:
                  chargeChanger.change(self.MCPB + '/A.mol2',
                                          self.MCPB + '/LIG.mol2', 'A', self.xyz.charges)
         else:
-            # When freq/ exists use the freq wavefunction (standard mode);
-            # otherwise (fragment mode skipped FREQ on the full structure)
-            # fall back to the opt/ wavefunction.
+            # A previous frequency calculation may still be on disk.
+            # Fragment mode must use the full system's OPT wavefunction.
             freq_dir = self.inputpath + '/orca_calculations/freq/'
-            if os.path.isdir(freq_dir) and os.path.isfile(freq_dir + 'orca_freq.gbw'):
-                multiwfn = MultiWfnInterface(freq_dir)
+            if not self.fragment_full:
+                self.status = self._runRESP(freq_dir, 'orca_freq', cores)
             else:
-                multiwfn = MultiWfnInterface(self.inputpath + '/orca_calculations/opt/',
-                                             orcaname='orca_opt')
-            self.status = multiwfn.run(cores)
-
-        if self.status == 0:
-            error('MultiWfn Calculations')
-            return 0
+                self.status = self._runRESP(self.inputpath + '/orca_calculations/opt/', 'orca_opt', cores)
         self.restarter.write('multiwfn')
         return 1
 
@@ -551,6 +530,7 @@ class PyConSolv:
         self.restarter.write('multiwfn')
 
         if use_qm:
+            amberInterface.checkQMOrder(self.MCPB)
             print(Color.GREEN + 'Converting ORCA output to MCPB.py compatible input...\n' + Color.END)
             faker = Faker(self.inputpath + '/orca_calculations/freq/')
             faker.fakecrds()
@@ -575,6 +555,9 @@ class PyConSolv:
             if self.status == 0:
                 error('MCPB step 1')
                 return 0
+
+            if not self.amber.checkMCPBBonds(self.MCPB):
+                raise ValueError('MCPB did not generate all required metal bonds')
 
         step = '2' if use_qm else '2b'
         self.status = self.amber.runMCPB(step)
@@ -603,7 +586,7 @@ class PyConSolv:
         if self.xyz.path is None:
             self.xyz.path = self.inputpath + '/MCPB_setup/'
             self.xyz.hasMetal = self.hasMetal
-        self.xyz.createFinalMol2(self.inputpath)
+        self.xyz.createFinalMol2(self.inputpath, resp_stage='opt' if self.fragment_full else 'freq')
 
         self.status = self.amber.runMCPB('4')
         if self.status == 0:
@@ -642,28 +625,21 @@ class PyConSolv:
         else:
             solutename = 'LIG'
         solv = Solvent()
-        solv.applyItem(solvent, self.MCPB + '/LIG_tleap.in',
-                          self.MCPB + '/LIG_tleap.in', self.MCPB, solutename)
-        if os.path.exists(self.inputpath+'/counterion'):
-            f = open(self.inputpath+'/counterion','r')
-            for line in f:
-                amount = line.split()[1]
-                self.counterion = line.split()[0]
-            f.close()
-        else:
-            self.counterion = ''
-            amount = 0
-        if self.counterIon != '':
-            ion = Counterion()
-            ionsAmber = ionlib()
-            if self.counterIon in list(ionsAmber.ionsinAmber.keys()):
-                ion.applyItem(self.counterIon, self.MCPB + '/LIG_tleap.in',
-                              self.MCPB + '/LIG_tleap.in', self.MCPB, solutename, amount)
-            else:
-                ion.applyItem(self.counterIon, self.MCPB + '/LIG_tleap.in',
-                                  self.MCPB + '/LIG_tleap.in', self.MCPB, solutename, amount)
+        leap = self.MCPB + '/LIG_tleap.in'
+        if not solv.applyItem(solvent, leap, leap, self.MCPB, solutename):
+            return 0
+        if self.counterIon:
+            if not Counterion().applyItem(self.counterIon, leap, leap, self.MCPB,
+                                          solutename, self.counterion_count):
+                return 0
         self.amber.tleapChecker(self.MCPB)
-        self.amber.changeBoxSize(self.MCPB + '/LIG_tleap.in',self.boxsize- self.amber.defaultbox)
+        # MCPB may use a different starting padding than the metal-free template.
+        # Apply the requested padding once, including on a tleap restart.
+        box_line = next((line for line in Path(leap).read_text().splitlines()
+                         if line.strip().lower().startswith('solvatebox ')), None)
+        if not box_line:
+            raise ValueError('Missing solvatebox in LIG_tleap.in')
+        self.amber.changeBoxSize(leap, self.boxsize - float(box_line.split()[3]))
         self.status = self.amber.runTleap()
 
         if self.status == 0:
@@ -707,21 +683,23 @@ class PyConSolv:
         if self.xyz is None:
             self.xyz = XYZ(self.db_file, self.db_metal_file)
             self.xyz.readFilenames(self.MCPB)
-            if len(self.xyz.filenames) == 1:
-                self.hasMetal = False
         self.checkTop()
         shutil.copyfile(self.MCPB + '/LIG_solv.inpcrd', self.inputpath + '/equilibration/00.rst7')
         shutil.copyfile(self.MCPB + '/LIG_solv.inpcrd', self.inputpath + '/equilibration/LIG_solv.inpcrd')
         shutil.copyfile(self.MCPB + '/LIG_solv.prmtop', self.inputpath + '/equilibration/LIG_solv.prmtop')
 
         restrain = None
-        if self.bondsRT == []:
+        if not self.bondsRT:
             if os.path.exists(self.inputpath + '/restraints'):
                 with open(self.inputpath + '/restraints', 'r') as f:
                     for line in f:
-                        self.bondsRT.append(line.split('-')[:-2])
-                        self.strenghtRT.append(line.split('-')[-2])
-                        self.forceConstants.append(line.split('-')[-1])
+                        if line.startswith('{'):
+                            self._addRestraint(json.loads(line), mapped=True)
+                        elif line.strip():
+                            # Legacy three-column format, with implicit zero width.
+                            atoms, offset, force = line.strip().rsplit('-', 2)
+                            self._addRestraint(dict(atoms=list(map(int, atoms.split('-'))),
+                                                    offset=float(offset), force=float(force)), mapped=True)
 
         if self.bondsRT != []:
             restrain = self.setupRestraint()
@@ -766,9 +744,10 @@ class PyConSolv:
             atoms = ''
 
             for unit in restraint:
-                atoms = atoms + ':1@{} '.format(unit)
+                atoms = atoms + '@{} '.format(unit)
             with open(self.MCPB + '/restraint.in', 'w') as f:
                 f.write(restraintTemplate.format(atoms, self.strenghtRT[counter],self.forceConstants[counter],self.forceConstants[counter],counter, self.restraintWidth[counter]))
+            os.chdir(self.MCPB)
             cpptraj.run('restraint')
             with open(self.MCPB + '/disang.{}'.format(counter), 'r') as f:
                 for line in f:
@@ -809,9 +788,9 @@ class PyConSolv:
             shutil.copyfile(sourceloc + '/scripts_and_inputs/solv.vmd', self.inputpath + '/simulation/solv.vmd')
             shutil.copyfile(sourceloc + '/scripts_and_inputs/dry_aligned.vmd', self.inputpath + '/simulation/dry_aligned.vmd')
             # shutil.copyfile(sourceloc + '/scripts_and_inputs/strip.sh', self.inputpath + '/simulation/strip.sh')
-        except:
-            print('Failed to copy files into simulation folder')
-            return 1
+        except OSError as exc:
+            print(f'Failed to copy files into simulation folder: {exc}')
+            return 0
 
         if engine == 'gromacs':
             if self.MDEngine == None:
@@ -871,17 +850,8 @@ class PyConSolv:
               'begin a 100ns cmd production run.\n'.format(self.inputpath + '/simulation'))
         print('A quick analysis of the simulation run can be performed using the \"pyconsolv sim-01 -a\" command, in your simulation folder\n\n')
 
-        if self.addSolvent == True:
-            Copier(self.inputpath+'/Solvent/solv_param/SLV.frcmod',
-                   self.solventPath+'/{}.frcmod'.format(self.solventAbb)).copy()
-            Copier(self.inputpath + '/Solvent/solv_param/SLV.mol2',
-                   self.solventPath + '/{}.mol2'.format(self.solventAbb)).copy()
-
         print(Color.GREEN + 'My job here is done!' + Color.END)
-
-        return 0
-
-
+        return 1
 
     def modifyDryScript(self, path, solvent):
         """
@@ -909,65 +879,56 @@ class PyConSolv:
         Function to check whether a metal is present in the input structure
 
         """
-        f = open(self.path, 'r')
-        for line in f:
-            if not line.split():
-                continue
-            elif line.split()[0].upper() in self.metals:
-                self.hasMetal = True
-                break
-        f.close()
+        xyz = XYZ(self.db_file, self.db_metal_file)
+        xyz.readXYZ(self.path)
+        self.hasMetal = any(xyz.isMetal(atom) for atom in xyz.atoms)
+
+    def _addRestraint(self, entry, mapped=False):
+        if not isinstance(entry, dict):
+            raise ValueError('Each restraint must be a JSON object')
+        atoms = entry.get('atoms')
+        if (not isinstance(atoms, list) or not 2 <= len(atoms) <= 4 or
+                any(type(i) is not int or i not in self.map.map for i in atoms)
+                or len(set(atoms)) != len(atoms)):
+            raise ValueError('Restraints require 2 to 4 distinct one-based atom IDs')
+        if not mapped:
+            atoms = [self.map.mapReference(i) for i in atoms]
+        offset = float(entry.get('offset', 0))
+        force = float(entry.get('force', 30))
+        width = float(entry.get('width', 0))
+        if not np.isfinite([offset, force, width]).all() or force < 0 or width < 0:
+            raise ValueError('Invalid restraint offset, force or width')
+        self.bondsRT.append(list(map(str, atoms)))
+        self.strenghtRT.append(offset)
+        self.forceConstants.append(force)
+        self.restraintWidth.append(width)
 
     def checkRT(self):
-        '''
-        This function will require input from the user to define restraints to be used in the simulation.
-        :return:
-        '''
-        Mapper = self.mapper()
-        self.bondsRT = []
-        self.strenghtRT = []
-        self.forceConstants = []
-        self.restraintWidth = []
-        stop = False
-        print('You have selected to perform a restrained simulation. In this approach, the position of the atoms you '
-              'selected will be held in place via the utilization of virtual bonds, angles or dihedrals between them,'
-              ' with a very high potential')
-
-        while not stop:
-            bond = input(Color.CYAN + 'Please input the virtual bonds in the format "atomid 1 - atomid 2" e.g. 1-2:\n' + Color.END)
-            if (len(bond.split('-')) < 2 or len(bond.split('-')) > 4) and bond != 'n':
-                print(Color.RED + 'Input is incorrect! Try again\n' + Color.END)
-                continue
-
-            if bond != 'n':
+        """Map original one-based atom IDs and save all values, including negative offsets."""
+        self.bondsRT, self.strenghtRT, self.forceConstants, self.restraintWidth = [], [], [], []
+        if self.headless is not None:
+            entries = self.headless.get('restraints')
+            if not isinstance(entries, list) or not entries:
+                raise ValueError('Headless restraints require a nonempty restraints list')
+            for entry in entries:
+                self._addRestraint(entry)
+        else:
+            while True:
+                answer = input('Restrained atom IDs, e.g. 1-2 or 1-2-3, or n to finish: ')
+                if answer.lower() == 'n':
+                    break
                 try:
-                    strength = float(input('Value to offset distance/angle/torsion in reference by (default 0):\n') or "0")
-                except:
-                    print(Color.RED + 'Input is incorrect! Try again\n' + Color.END)
-                    continue
-                try:
-                    force = float(input('Please enter distance/angle/torsion restraint force constant (kcal/mol, default 30):\n') or "30")
-                except:
-                    print(Color.RED + 'Input is incorrect! Try again\n' + Color.END)
-                    continue
-                try:
-                    width = float(input('Please enter distance/angle/torsion restraint width (Angstrom, default 0):\n') or "0")
-                except:
-                    print(Color.RED + 'Input is incorrect! Try again\n' + Color.END)
-                    continue
-                tmp = []
-                for atom in bond.split('-'):
-                    tmp.append(str(Mapper.mapReference(int(atom))))
-                self.bondsRT.append(tmp)
-                self.strenghtRT.append(strength)
-                self.forceConstants.append(force)
-                self.restraintWidth.append(width)
-                print('Added restraint, enter "n" to stop\n')
-            else:
-                stop = True
-        with open(self.inputpath + '/restraints', 'w') as f:
-            for i in range(len(self.bondsRT)):
-                f.write('{}-{}-{}\n'.format('-'.join(self.bondsRT[i]), self.strenghtRT[i],self.forceConstants[i]))
+                    self._addRestraint(dict(atoms=list(map(int, answer.split('-'))),
+                                            offset=input('Reference offset [0]: ') or 0,
+                                            force=input('Force constant [30]: ') or 30,
+                                            width=input('Width [0]: ') or 0))
+                except ValueError as exc:
+                    print(exc)
+        with open(self.inputpath + '/restraints', 'w') as stream:
+            for atoms, offset, force, width in zip(self.bondsRT, self.strenghtRT,
+                                                    self.forceConstants, self.restraintWidth):
+                entry = dict(atoms=list(map(int, atoms)), offset=offset, force=force, width=width)
+                stream.write(json.dumps(entry) + '\n')
 
     def mapper(self) -> XYZMapper:
         '''
@@ -981,484 +942,132 @@ class PyConSolv:
 
 
 
+    def runCharmmFromFragment(self, fragment_hess_file: str,
+                              fragment_xyz_file: str, *args, full_indices=None, **kwargs):
+        """Use a capped fragment Hessian and full-system geometry and charges."""
+        if full_indices is None:
+            raise ValueError('CHARMM fragment parametrization requires an atom mapping')
+        return self.runCharmm(*args, **kwargs,
+                              _fragment=(fragment_hess_file, fragment_xyz_file, full_indices))
+
+    @restore_directory
     def runCharmm(self, charge: int = 0, method: str = 'PBE0', basis: str = 'def2-SVP',
-                  dsp: str = 'D4', cpu: int = 12, memory: int = 3000,
+                  dsp: str = 'D4', cpu: int = 12, memory: int = 2000,
                   solvent: str = 'Water', multiplicity: int = 1, opt: bool = True,
                   box: int = 20, ion_concentration: float = 0.15,
-                  charge_method: str = 'resp'):
-        """Alternative parametrization pipeline that emits CHARMM36 topology.
-
-        Shares the ORCA front-end of the AMBER workflow, then switches to
-        CGenFF (ligand) + native Seminario/FFTK (metal + high-penalty bonded
-        terms) for parameters and ParmEd + Packmol for PSF assembly and
-        solvation. No VMD and no easyPARM required.
-
-        charge_method:
-          'resp'              - RESP via MultiWfn (default; matches AMBER path)
-          'water-interaction' - FFTK-style probe-water QM fit
-        """
+                  charge_method: str = 'resp', _fragment=None):
+        """Generate CHARMM36 solute and solvated PSF/PDB files and parameters."""
         self.startInfo()
-        print(Color.GREEN + 'Entering CHARMM parametrization...\n' + Color.END)
-
-        self.checkRestart()
-        self.setup(charge=charge, method=method, basis=basis, dsp=dsp, cpcm=solvent,
-                   cpu=cpu, memory=memory, multiplicity=multiplicity, opt=opt)
-
-        if self.restart < 2:
-            if self.orca(opt=opt) == 0:
-                return
-
-        charmm_dir = os.path.join(self.inputpath, 'charmm_setup')
-        os.makedirs(charmm_dir, exist_ok=True)
-        opt_xyz = os.path.join(self.inputpath, 'orca_calculations/opt/orca_opt.xyz')
-        if not os.path.isfile(opt_xyz):
-            opt_xyz = self.path
-
-        charmm = CharmmInterface(charmm_dir)
+        if solvent.lower() != 'water':
+            raise ValueError('CHARMM setup currently supports --solvent Water (TIP3P)')
+        if charge_method not in ('resp', 'water-interaction'):
+            raise ValueError('Unknown CHARMM charge method')
+        charmm = CharmmInterface(os.path.join(self.inputpath, 'charmm_setup'))
         if not charmm.checkDependencies():
-            error('CHARMM dependency check (CGenFF / Packmol)')
+            return 0
+        self.checkRestart()
+        if not self.setup(charge=charge, method=method, basis=basis, dsp=dsp, cpcm='Water',
+                          cpu=cpu, memory=memory, multiplicity=multiplicity, opt=opt,
+                          prepare_ions=False):
+            return 0
+        use_freq = bool(self.hasMetal) and _fragment is None
+        if self.restart < 2 and not self.orca(opt=opt, freq=use_freq):
             return 0
 
+        root = Path(self.inputpath, 'orca_calculations')
+        opt_xyz = root / 'opt' / 'orca_opt.xyz'
         self.xyz = XYZ(self.db_file, self.db_metal_file)
         self.xyz.readXYZ(opt_xyz)
         self.xyz.calculateDistanceMatrix()
         self.xyz.generateAdjacencyMatrix()
         self.xyz.generateLinkList()
-
-        # Ligand parametrization via CGenFF (one mol2 per ligand).
-        ligand_pdb = os.path.join(charmm_dir, 'LIG.pdb')
-        xyzToCharmmPDB(opt_xyz, ligand_pdb, resname='LIG', segid='LIG')
-        ligand_mol2 = os.path.join(charmm_dir, 'LIG.mol2')
-        import subprocess
-        subprocess.run(['antechamber -fi pdb -fo mol2 -i LIG.pdb -o LIG.mol2 -c bcc '
-                        '-pf y -nc {} > antechamber.out'.format(int(charge))],
-                       shell=True, cwd=charmm_dir)
-        cgenff_str = ''
-        lig_rtf_path = ''
-        lig_prm_path = ''
-        if os.path.isfile(ligand_mol2):
-            lig_rtf_path, lig_prm_path = charmm.generateLigandParams(ligand_mol2)
-            cgenff_str = os.path.join(charmm_dir,
-                                       os.path.splitext(os.path.basename(ligand_mol2))[0] + '.str')
+        ligand_pdb = os.path.join(charmm.path, 'LIG.pdb')
+        xyzToCharmmPDB(opt_xyz, ligand_pdb)
+        rtf, types, bonds, metals = charmm.assembleSolute(
+            self.xyz, ligand_pdb, self._charmmMetalBondsAsIndices(), charge)
+        if metals:
+            hess = root / 'freq' / 'orca_freq.hess'
+            fragment = None
+            if _fragment is not None:
+                hess, frag_xyz, indices = _fragment
+                geom = XYZ(self.db_file, self.db_metal_file)
+                geom.readXYZ(frag_xyz)
+                mapped = [self.map.mapReference(i+1)-1 if i is not None else None
+                          for i in indices]
+                fragment = geom, mapped
+            charmm.fitMetalCenters(self.xyz, hess, types, bonds, metals, fragment)
 
         if charge_method == 'water-interaction':
             self._charmmApplyWaterInteractionCharges(
-                charmm, lig_rtf_path, lig_prm_path, opt_xyz,
-                charge, cpu, memory)
+                charmm, rtf, bonds, charge, cpu, memory, multiplicity)
         else:
-            self._charmmApplyRESP(charmm, lig_rtf_path, cpu, charge)
-
-        # Metal parameters from the ORCA Hessian (if a metal is present).
-        hess_file = os.path.join(self.inputpath, 'orca_calculations/freq/orca.hess')
-        if self.hasMetal and os.path.isfile(hess_file):
-            bonds, angles, metal_indices = self._charmmBuildConnectivity()
-            atom_types = self._charmmResolveAtomTypes(cgenff_str)
-            coords = np.asarray(self.xyz.coords, dtype=float)
-            charmm.generateMetalParams(
-                xyz_coords_ang=coords,
-                elements=list(self.xyz.atoms),
-                hessian_file=hess_file,
-                bonds=bonds,
-                angles=angles,
-                metal_indices=metal_indices,
-                atom_types=atom_types,
-            )
-
-        rtf_out, prm_out = charmm.mergeParameters(out_base='system')
-        metal_bonds_idx = self._charmmMetalBondsAsIndices()
-        psf, pdb = charmm.buildPSF(ligand_pdb, metal_bonds=metal_bonds_idx)
+            self._charmmApplyRESP(charmm, rtf, cpu, charge, use_freq)
+        charmm.mergeParameters(out_base='system')
+        charmm.buildPSF(ligand_pdb)
+        psf, pdb = charmm.solvate(padding=float(box), solvent_name='water',
+                                  concentration=ion_concentration)
         if not psf:
-            error('PSF generation')
-            return 0
-
-        psf_solv, pdb_solv = charmm.solvate(padding=float(box),
-                                            solvent_name=solvent.lower(),
-                                            concentration=ion_concentration)
-        if not psf_solv:
             error('Packmol solvate')
             return 0
-
-        print(Color.GREEN + 'CHARMM parametrization complete.' + Color.END)
-        print('  topology : {}'.format(rtf_out))
-        print('  params   : {}'.format(prm_out))
-        print('  psf/pdb  : {} / {}'.format(psf_solv, pdb_solv))
+        print(Color.GREEN + f'CHARMM parametrization complete in {charmm.path}' + Color.END)
         self.status = 1
         return 1
 
-    # ------------------------------------------------------------------
-    # CHARMM-path helpers
-    # ------------------------------------------------------------------
+    def _charmmApplyRESP(self, charmm, lig_rtf_path, cpu, target_charge, use_freq):
+        """Apply every full-system charge, including distinct metal centers."""
+        step = 'freq' if use_freq else 'opt'
+        directory = Path(self.inputpath, 'orca_calculations', step)
+        stem = 'orca_' + step
+        self._runRESP(str(directory), stem, cpu)
+        with (directory / (stem + '.molden.chg')).open() as f:
+            records = [line.split() for line in f if line.strip()]
+        if any(len(row) < 5 for row in records) or (
+                [row[0].upper() for row in records] != [el.upper() for el in self.xyz.atoms]):
+            raise ValueError('CHARMM RESP atom order does not match the optimized geometry')
+        charges = [float(row[-1]) for row in records]
+        if not np.isfinite(charges).all() or abs(sum(charges) - target_charge) > 0.01:
+            raise ValueError('CHARMM RESP charges do not match the requested molecular charge')
+        # assembleSolute emits a single RESI in full-system XYZ order.
+        charmm.applyRESPCharges(lig_rtf_path, charges, target_total=float(target_charge))
 
-    def _charmmApplyRESP(self, charmm, lig_rtf_path: str, cpu: int,
-                         target_charge: int):
-        """Run MultiWfn on the ORCA wavefunction and overwrite CGenFF charges.
-
-        Uses the freq wavefunction when a metal is present (matches the
-        AMBER path), otherwise the opt wavefunction. The resulting .chg
-        file has one line per atom in XYZ order: `<element> x y z q`.
-        """
-        if not lig_rtf_path or not os.path.isfile(lig_rtf_path):
-            return
-        if self.hasMetal:
-            mw_dir = os.path.join(self.inputpath, 'orca_calculations/freq')
-            orcaname = 'orca_freq'
-        else:
-            mw_dir = os.path.join(self.inputpath, 'orca_calculations/opt')
-            orcaname = 'orca_opt'
-        chg_file = os.path.join(mw_dir, orcaname + '.molden.chg')
-        if not os.path.isfile(chg_file):
-            mw = MultiWfnInterface(mw_dir, orcaname=orcaname)
-            if mw.run(cpu) == 0:
-                print(Color.YELLOW + 'MultiWfn RESP failed; keeping CGenFF '
-                                       'charges.' + Color.END)
-                return
-        if not os.path.isfile(chg_file):
-            fallback = os.path.join(mw_dir, orcaname + '.chg')
-            if os.path.isfile(fallback):
-                chg_file = fallback
-            else:
-                return
-        resp_charges = []
-        with open(chg_file) as f:
-            for line in f:
-                parts = line.split()
-                if len(parts) >= 5:
-                    resp_charges.append(float(parts[-1]))
-        if not resp_charges:
-            return
-        # Atom names in the CHARMM PDB follow `{element}{1-based-index}`
-        # (see charmm_formats.xyzToCharmmPDB); the CGenFF RTF uses the
-        # same names, so we can match by name for robustness.
-        atom_names = ['{}{}'.format(el, i + 1)
-                      for i, el in enumerate(self.xyz.atoms)]
-        charmm.applyRESPCharges(lig_rtf_path, resp_charges,
-                                atom_names=atom_names,
-                                target_total=float(target_charge))
-        print(Color.GREEN + 'RESP charges applied to {}'.format(
-            os.path.basename(lig_rtf_path)) + Color.END)
-
-    def _charmmApplyWaterInteractionCharges(self, charmm, lig_rtf_path: str,
-                                              lig_prm_path: str, opt_xyz: str,
-                                              target_charge: int, cpu: int,
-                                              memory: int = 2000):
-        """FFTK-style water-interaction charge fit.
-
-        Runs Phase A (polar-site detection + TIP3P probe placement),
-        Phase B (ORCA SP batch on each probe) and Phase C (constrained
-        least-squares fit) end-to-end and writes the fitted charges back
-        into ``lig_rtf_path``. Any failure (no sites, ORCA missing, fit
-        non-convergent) leaves the CGenFF charges untouched.
-        """
+    def _charmmApplyWaterInteractionCharges(self, charmm, lig_rtf_path, bonds,
+                                            target_charge, cpu, memory, multiplicity):
+        """Fit probe interactions with base and generated nonbonded parameters."""
         from .interfaces.water_interaction import WaterInteractionCharges
         from .misc.polar_sites import detectPolarSites, placeWaters
         from .misc.charge_fitter import fitCharges
-        from .misc.charmm_formats import readRTFAtoms, readNonbondedLJ
+        from .misc.charmm_formats import readRTFAtoms
 
-        if not (lig_rtf_path and os.path.isfile(lig_rtf_path)):
-            return
-        rtf_atoms = readRTFAtoms(lig_rtf_path)
-        if not rtf_atoms:
-            print(Color.YELLOW + 'No CGenFF atoms found in RTF; '
-                                  'keeping defaults' + Color.END)
-            return
-
-        if self.xyz is None or self.xyz.coords is None:
-            self.xyz = XYZ(self.db_file, self.db_metal_file)
-            self.xyz.readXYZ(opt_xyz)
-            self.xyz.calculateDistanceMatrix()
-            self.xyz.generateAdjacencyMatrix()
-            self.xyz.generateLinkList()
         coords = np.asarray(self.xyz.coords, dtype=float)
         elements = list(self.xyz.atoms)
-
-        if len(rtf_atoms) != len(elements):
-            print(Color.YELLOW + 'RTF/XYZ atom count mismatch ({} vs {}); '
-                                  'aborting water-interaction fit'.format(
-                                      len(rtf_atoms), len(elements))
-                  + Color.END)
-            return
-        atom_names = [a[0] for a in rtf_atoms]
+        rtf_atoms = readRTFAtoms(lig_rtf_path)
         atom_types = [a[1] for a in rtf_atoms]
         initial_q = np.array([a[2] for a in rtf_atoms])
-
-        ligand_lj = np.zeros((len(rtf_atoms), 2))
-        lj_lookup = readNonbondedLJ(lig_prm_path) if lig_prm_path else {}
-        for i, t in enumerate(atom_types):
-            ligand_lj[i] = lj_lookup.get(t, (-0.05, 2.0))
-
-        bonds = []
-        for i, nbrs in enumerate(self.xyz.linkList):
-            for j in nbrs:
-                if i < j:
-                    bonds.append((i, j))
-        metal_bonded = set()
-        for entry in self.xyz.metalBonds:
-            parts = entry.split()
-            a, b = int(parts[0]), int(parts[2])
-            bonds.append((min(a, b), max(a, b)))
-            metal_bonded.add(b)
-
+        params = charmm.builder.loadParameters(charmm.base_files + charmm.rtf_files,
+                                               charmm.prm_files)
+        lj = [params.atom_types_str[t] for t in atom_types]
+        ligand_lj = np.array([(atom.epsilon, atom.rmin) for atom in lj])
+        metal_bonded = {b for _, b in self._charmmMetalBondsAsIndices()}
         sites = detectPolarSites(coords, elements, bonds, atom_types=atom_types)
         sites = [s for s in sites if s.heavy_idx not in metal_bonded]
         if not sites:
-            print(Color.YELLOW + 'No FFTK-fittable polar sites '
-                                  '(all polar atoms metal-bonded?); '
-                                  'keeping CGenFF charges' + Color.END)
-            return
-        print(Color.GREEN + 'Water-interaction fit: {} probe(s) on {} polar '
-                             'site(s)'.format(
-                                 len(sites),
-                                 len({s.heavy_idx for s in sites})) + Color.END)
+            raise ValueError('No suitable water probe sites. Select --charge-method resp')
         probes = placeWaters(sites, coords)
-
         wi_dir = os.path.join(self.inputpath, 'water_interaction')
         wic = WaterInteractionCharges(wi_dir, cpu=cpu, memory=memory)
         if not wic.checkpath():
-            print(Color.RED + 'ORCA not available; falling back to RESP'
-                  + Color.END)
-            return self._charmmApplyRESP(charmm, lig_rtf_path, cpu,
-                                          target_charge)
-        results = wic.runBatch(probes, coords, elements,
-                                charge=int(target_charge), multiplicity=1)
-        if not results:
-            print(Color.RED + 'Water-interaction QM batch failed; '
-                              'keeping CGenFF charges' + Color.END)
-            return
-
-        type_groups = {}
-        for i, t in enumerate(atom_types):
-            type_groups.setdefault(t, []).append(i)
-        symmetry = [g for g in type_groups.values() if len(g) > 1]
-
-        fit = fitCharges(
-            qm_results=results,
-            ligand_coords=coords,
-            ligand_elements=elements,
-            initial_charges=initial_q,
-            ligand_lj=ligand_lj,
-            total_charge=float(target_charge),
-            symmetry_groups=symmetry,
-        )
+            raise RuntimeError('ORCA not found for the water-interaction fit')
+        results = wic.runBatch(probes, coords, elements, charge=int(target_charge),
+                               multiplicity=multiplicity)
+        if not results or len(results) != len(probes):
+            raise RuntimeError('One or more water-interaction calculations failed')
+        fit = fitCharges(qm_results=results, ligand_coords=coords, ligand_elements=elements,
+                         initial_charges=initial_q, ligand_lj=ligand_lj,
+                         total_charge=float(target_charge))
         if not fit.success:
-            print(Color.YELLOW + 'Charge fit did not converge ({}); '
-                                  'keeping CGenFF charges'.format(fit.message)
-                  + Color.END)
-            return
-        print(Color.GREEN + 'Fit RMSD = {:.3f} kcal/mol over {} probes'.format(
-            fit.rmsd, len(results)) + Color.END)
+            raise RuntimeError(f'Charge fit did not converge ({fit.message})')
         charmm.applyRESPCharges(lig_rtf_path, list(fit.charges),
-                                  atom_names=atom_names,
-                                  target_total=float(target_charge))
-
-    def _charmmBuildConnectivity(self):
-        """Return (bonds, angles, metal_indices) derived from self.xyz.
-
-        bonds is a list of unique (i, j) pairs with i < j, including the
-        metal-ligand bonds that generateLinkList() excludes. Angles are all
-        unique triples (i, j, k) with j as apex.
-        """
-        neighbours = [set(n) for n in self.xyz.linkList]
-        for entry in self.xyz.metalBonds:
-            parts = entry.split()
-            a = int(parts[0])
-            b = int(parts[2])
-            neighbours[a].add(b)
-            neighbours[b].add(a)
-
-        bonds = set()
-        for i, nbrs in enumerate(neighbours):
-            for j in nbrs:
-                if i < j:
-                    bonds.add((i, j))
-
-        angles = set()
-        for j, nbrs in enumerate(neighbours):
-            nlist = sorted(nbrs)
-            for a_idx in range(len(nlist)):
-                for b_idx in range(a_idx + 1, len(nlist)):
-                    i, k = nlist[a_idx], nlist[b_idx]
-                    angles.add((min(i, k), j, max(i, k)))
-
-        metal_indices = [i for i, el in enumerate(self.xyz.atoms)
-                         if self.xyz.isMetal(el)]
-        return sorted(bonds), sorted(angles), metal_indices
-
-    def _charmmResolveAtomTypes(self, cgenff_str_file: str):
-        """Build a per-atom CGenFF type list for self.xyz.atoms.
-
-        Uses CGenFF's RESI ATOM records (in atom order) when available;
-        otherwise falls back to db/charmm_atomtypes.txt element defaults.
-        """
-        from .interfaces.cgenff import CGenFFInterface
-        from .interfaces.fftk import metalAtomType
-
-        default_map = {}
-        atmap_path = os.path.join(os.path.dirname(__file__), 'db',
-                                   'charmm_atomtypes.txt')
-        if os.path.isfile(atmap_path):
-            with open(atmap_path) as f:
-                for line in f:
-                    s = line.split('#', 1)[0].split()
-                    if len(s) >= 2:
-                        default_map[s[0].upper()] = s[1]
-
-        cgenff_types = {}
-        if cgenff_str_file and os.path.isfile(cgenff_str_file):
-            cgenff_types = CGenFFInterface().parseAtomTypes(cgenff_str_file)
-
-        types = []
-        for i, el in enumerate(self.xyz.atoms):
-            if self.xyz.isMetal(el):
-                types.append(metalAtomType(el))
-                continue
-            name = '{}{}'.format(el, i + 1)
-            if name in cgenff_types:
-                types.append(cgenff_types[name])
-            else:
-                types.append(default_map.get(el.upper(), el.upper()))
-        return types
-
-    def runCharmmFromFragment(self, fragment_hess_file: str,
-                               fragment_xyz_file: str,
-                               charge: int = 0, method: str = 'PBE0',
-                               basis: str = 'def2-SVP', dsp: str = 'D4',
-                               cpu: int = 12, memory: int = 3000,
-                               solvent: str = 'Water', multiplicity: int = 1,
-                               opt: bool = True, box: int = 20,
-                               ion_concentration: float = 0.15,
-                               charge_method: str = 'resp'):
-        """Fragment-mode CHARMM parametrization.
-
-        The fragment is assumed to have already been optimised and had a
-        frequency calculation run (``fragment_hess_file`` + ``fragment_xyz_file``
-        are the ORCA outputs). Only ORCA opt is run on the full structure —
-        CGenFF handles ligand bonded terms, RESP handles charges, and the
-        fragment Hessian feeds FFTK/Seminario for the metal-local bonds and
-        angles. Metal atom types follow the M<Sym> convention so
-        fragment-derived PRM entries merge cleanly with the full-structure
-        CGenFF output.
-        """
-        from .interfaces.fftk import parseOrcaHessian
-
-        self.startInfo()
-        print(Color.GREEN + 'Entering CHARMM fragment parametrization...\n'
-              + Color.END)
-
-        self.checkRestart()
-        self.setup(charge=charge, method=method, basis=basis, dsp=dsp,
-                   cpcm=solvent, cpu=cpu, memory=memory,
-                   multiplicity=multiplicity, opt=opt)
-
-        if self.restart < 2:
-            if self.orca(opt=opt) == 0:
-                return 0
-
-        charmm_dir = os.path.join(self.inputpath, 'charmm_setup')
-        os.makedirs(charmm_dir, exist_ok=True)
-        opt_xyz = os.path.join(self.inputpath,
-                               'orca_calculations/opt/orca_opt.xyz')
-        if not os.path.isfile(opt_xyz):
-            opt_xyz = self.path
-
-        charmm = CharmmInterface(charmm_dir)
-        if not charmm.checkDependencies():
-            error('CHARMM dependency check (CGenFF / Packmol)')
-            return 0
-
-        self.xyz = XYZ(self.db_file, self.db_metal_file)
-        self.xyz.readXYZ(opt_xyz)
-        self.xyz.calculateDistanceMatrix()
-        self.xyz.generateAdjacencyMatrix()
-        self.xyz.generateLinkList()
-
-        ligand_pdb = os.path.join(charmm_dir, 'LIG.pdb')
-        xyzToCharmmPDB(opt_xyz, ligand_pdb, resname='LIG', segid='LIG')
-        ligand_mol2 = os.path.join(charmm_dir, 'LIG.mol2')
-        import subprocess
-        subprocess.run(['antechamber -fi pdb -fo mol2 -i LIG.pdb -o LIG.mol2 '
-                        '-c bcc -pf y -nc {} > antechamber.out'
-                        .format(int(charge))],
-                       shell=True, cwd=charmm_dir)
-        cgenff_str = ''
-        lig_rtf_path = ''
-        lig_prm_path = ''
-        if os.path.isfile(ligand_mol2):
-            lig_rtf_path, lig_prm_path = charmm.generateLigandParams(ligand_mol2)
-            cgenff_str = os.path.join(
-                charmm_dir,
-                os.path.splitext(os.path.basename(ligand_mol2))[0] + '.str')
-
-        if charge_method == 'water-interaction':
-            self._charmmApplyWaterInteractionCharges(
-                charmm, lig_rtf_path, lig_prm_path, opt_xyz,
-                charge, cpu, memory)
-        else:
-            self._charmmApplyRESP(charmm, lig_rtf_path, cpu, charge)
-
-        # Metal bonded params: derive from the fragment's Hessian, not the
-        # full structure's. Build an independent XYZ for the fragment and
-        # feed its bonds/angles/metal indices into FFTK.
-        if self.hasMetal and os.path.isfile(fragment_hess_file):
-            frag_xyz = XYZ(self.db_file, self.db_metal_file)
-            frag_xyz.readXYZ(fragment_xyz_file)
-            frag_xyz.generateAdjacencyMatrix()
-            frag_xyz.generateLinkList()
-            neighbours = [set(n) for n in frag_xyz.linkList]
-            for entry in frag_xyz.metalBonds:
-                parts = entry.split()
-                neighbours[int(parts[0])].add(int(parts[2]))
-                neighbours[int(parts[2])].add(int(parts[0]))
-            bonds = sorted({(i, j) for i, nbrs in enumerate(neighbours)
-                            for j in nbrs if i < j})
-            angles = set()
-            for j, nbrs in enumerate(neighbours):
-                nlist = sorted(nbrs)
-                for a in range(len(nlist)):
-                    for b in range(a + 1, len(nlist)):
-                        i, k = nlist[a], nlist[b]
-                        angles.add((min(i, k), j, max(i, k)))
-            metal_indices = [i for i, el in enumerate(frag_xyz.atoms)
-                             if frag_xyz.isMetal(el)]
-            # Atom types: CGenFF types on the full structure don't apply to
-            # fragment indices. Fall back to element defaults (sufficient
-            # for metal-local bonds/angles — typing is only used for
-            # metal-ligand param naming).
-            saved_xyz = self.xyz
-            self.xyz = frag_xyz
-            atom_types = self._charmmResolveAtomTypes('')
-            self.xyz = saved_xyz
-            coords = np.asarray(frag_xyz.coords, dtype=float)
-            charmm.generateMetalParams(
-                xyz_coords_ang=coords,
-                elements=list(frag_xyz.atoms),
-                hessian_file=fragment_hess_file,
-                bonds=sorted(bonds),
-                angles=sorted(angles),
-                metal_indices=metal_indices,
-                atom_types=atom_types,
-            )
-
-        rtf_out, prm_out = charmm.mergeParameters(out_base='system')
-        metal_bonds_idx = self._charmmMetalBondsAsIndices()
-        psf, pdb = charmm.buildPSF(ligand_pdb, metal_bonds=metal_bonds_idx)
-        if not psf:
-            error('PSF generation')
-            return 0
-
-        psf_solv, pdb_solv = charmm.solvate(padding=float(box),
-                                            solvent_name=solvent.lower(),
-                                            concentration=ion_concentration)
-        if not psf_solv:
-            error('Packmol solvate')
-            return 0
-
-        print(Color.GREEN + 'CHARMM fragment parametrization complete.'
-              + Color.END)
-        print('  topology : {}'.format(rtf_out))
-        print('  params   : {}'.format(prm_out))
-        print('  psf/pdb  : {} / {}'.format(psf_solv, pdb_solv))
-        self.status = 1
-        return 1
+                               target_total=float(target_charge))
 
     def _charmmMetalBondsAsIndices(self):
         """Return metal-ligand bonds as [(i, j), ...] 0-based index tuples."""
@@ -1470,8 +1079,9 @@ class PyConSolv:
             out.append((int(parts[0]), int(parts[2])))
         return out
 
+    @restore_directory
     def run(self, charge: int = 0, method: str = 'PBE0', basis: str = 'def2-SVP', dsp: str = 'D4', cpu: int = 12,
-            memory: int = 3000,
+            memory: int = 2000,
             solvent: str = 'Water', multiplicity: int = 1, engine: str = 'amber', opt: bool = True, box: int = 20, rst: bool = False,
             cart: str = None, cartstr: int = 100):
         """
@@ -1500,41 +1110,39 @@ class PyConSolv:
         print(Color.GREEN + 'Entering initial setup...\n\n' + Color.END)
 
         self.checkRestart()
-        self.setup(charge=charge, method=method, basis=basis, dsp=dsp, cpcm=solvent, cpu=cpu, memory=memory,
-                   multiplicity=multiplicity, opt=opt)
+        if self.restart == 9:
+            print('This structure has already completed parametrization.')
+            return 1
+        if not self.setup(charge=charge, method=method, basis=basis, dsp=dsp, cpcm=solvent, cpu=cpu, memory=memory,
+                          multiplicity=multiplicity, opt=opt):
+            return 0
         if rst:
             self.checkRT()
 
         if self.restart < 2:
             if self.orca(opt = opt) == 0:
-                return
+                return 0
 
         if self.restart < 3:
             if self.antechamber() == 0:
-                return
-            if not self.hasMetal:
-                print('No metal has been found in your file, switching to simple parametrization')
-                self.multiwfn(cpu)
-                self.restart = 6  # skip mcpb and multiwfn if no metal
-
+                return 0
         if self.restart < 5:
             if self.multiwfn(cpu) == 0:
-                return
+                return 0
 
         if self.restart < 6:
             if self.MCPB_script() == 0:
-                return
+                return 0
 
         if self.restart < 7:
             if self.tleap(solvent, box) == 0:
-                return
+                return 0
 
         if self.restart < 8:
             if self.equilibration(cpu, engine, cart=cart, cartstr = cartstr) == 0:
-                return
+                return 0
 
         if self.restart < 9:
             if self.prepareSimulation(solvent, engine, cart = cart, cartstr=cartstr) == 0:
-                return
-        if self.restart == 9:
-            print('This structure has already completed parametrization, please make sure you are using the correct input\n')
+                return 0
+        return 1

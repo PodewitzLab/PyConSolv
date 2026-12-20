@@ -1,5 +1,7 @@
 import os.path
 import shutil
+from pathlib import Path
+from string import ascii_uppercase
 
 import numpy as np
 import pandas as pd
@@ -103,7 +105,7 @@ class XYZ:
             if line.split() == []:
                 continue
             else:
-                self.atoms.append(line.split()[0])
+                self.atoms.append(line.split()[0].capitalize())
                 self.coords.append(line.split()[1:])
         f.close()
         self.coords = np.asarray(self.coords, dtype=float)
@@ -139,36 +141,22 @@ class XYZ:
         """
 
         self.Adjmat = np.zeros(self.Dmat.shape)
-        recorded_metal_bonds = set()  # Track recorded bonds to avoid duplicates
-        for i in range(self.Dmat.shape[0]):
-            for j in range(self.Dmat.shape[1]):
-                met = False
-                a = self.Amat[i][j].split('-')
-                dist = self.db[a[0]] + self.db[a[1]]
-                if i == j:
+        self.metalBonds = []
+        for i, first in enumerate(self.atoms):
+            for j in range(i + 1, len(self.atoms)):
+                second = self.atoms[j]
+                if not (self.isMetal(first) or self.isMetal(second)):
+                    if self.Dmat[i, j] <= 0.6 * (self.db[first] + self.db[second]):
+                        self.Adjmat[i, j] = self.Adjmat[j, i] = 1
                     continue
-                if self.Dmat[i][j] <= dist * 0.6:
-                    self.Adjmat[i][j] = 1
-                if self.isMetal(a[0]) and self.isMetal(a[1]):
-                    # Metal-metal bond
-                    dist = self.metalRadius.get(a[0].upper()) + self.metalRadius.get(a[1].upper())
-                    met = True
-                elif self.isMetal(a[0]):
-                    # Metal-ligand bond (metal is first atom)
-                    dist = self.metalRadius.get(a[0].upper()) + self.db[a[1]]
-                    met = True
-                elif self.isMetal(a[1]):
-                    # Metal-ligand bond (metal is second atom) - record from metal's perspective
-                    dist = self.db[a[0]] + self.metalRadius.get(a[1].upper())
-                    met = True
-                if met:
-                    self.Adjmat[i][j] = 0
-                    if self.Dmat[i][j] <= dist * 1.0:
-                        # Avoid duplicate bonds by using sorted tuple as key
-                        bond_key = tuple(sorted([i, j]))
-                        if bond_key not in recorded_metal_bonds:
-                            self.metalBonds.append('{} @{}{} {}'.format(str(i), a[1], str(j), str(j)))
-                            recorded_metal_bonds.add(bond_key)
+                # A bridge may be bonded to multiple metals. Record each pair
+                # once, always with the metal first, in original XYZ indices.
+                metal, partner = (i, j) if self.isMetal(first) else (j, i)
+                element = self.atoms[partner]
+                radius = (self.metalRadius[element.upper()] if self.isMetal(element)
+                          else self.db[element])
+                if self.Dmat[i, j] <= self.metalRadius[self.atoms[metal].upper()] + radius:
+                    self.metalBonds.append(f'{metal} @{element}{partner} {partner}')
 
     def generateLinkList(self):
         """
@@ -213,6 +201,9 @@ class XYZ:
                 self.connected.append(self.DFSaux(i, temp, visited))
         for elem in self.connected:
             elem.sort()
+        # The QM geometry, PDB serials and MCPB ion_ids must all use the
+        # same stable order, including when a second pass reads the QM XYZ.
+        self.connected.sort(key=lambda group: not self.isMetal(self.atoms[group[0]]))
 
     def DFSaux(self, vertex, temp, visited):
         """
@@ -247,259 +238,116 @@ class XYZ:
         self.chain = self.chain[np.lexsort((self.chain[:, 0], self.chain[:, 1]))]
 
     def createPDB(self):
-        """
-        Create a file following PDB format standards
-
-        Parameters:
-
-        Class variables:
-        """
-        # todo clean up this function and use string.format() method
-
+        """Build one PDB per component with fixed-width coordinates and IDs."""
         self.files = []
+        for index, group in enumerate(self.connected):
+            records = []
+            chain = str(index + 1) if index < 9 else 'A'
+            residue = ascii_uppercase[index % 26]
+            for serial, atom in enumerate(group, start=1):
+                element = self.atoms[atom]
+                coords = [str(x.round(3)) for x in self.coords[atom]]
+                if any(len(x) > 8 for x in coords):
+                    raise ValueError(f'Coordinates for atom {atom + 1} exceed the PDB field width')
+                xyz = ''.join(f'{x:>8}' for x in coords)
+                records.append(f'HETATM{serial:5} {element:<4} {residue:>3} {chain}{index+1:4}'
+                               f'    {xyz}  1.00  0.00          {element:>2}\n')
+            self.files.append(records + ['TER\n'])
 
-        for e in range(len(self.connected)):
-            file = []
-            atoms = len(self.connected[e])
-            metal = False
-
-            for i in range(atoms):
-
-                atom_pos = self.connected[e][i]
-                if self.isMetal(self.atoms[atom_pos]):
-                    metal = True
-
-                line = ''
-                atom = 'HETATM'
-                line = line + atom  # Col 1-6 Identifier HETATM
-
-                atomSN = [' ', ' ', ' ', ' ', ' ']  # col 7-11 Atom Serial Number
-                SN = str(i + 1)
-                if len(SN) > 5:
-                    print('Serial Number is too long for atom %d!' % i)
-                for j in range(len(SN)):
-                    atomSN[4 - j] = SN[-(j + 1)]
-                string = ''
-                string = string.join(atomSN)
-                line = line + string
-
-                line = line + ' '  # Col 12 is empty
-
-                if len(self.atoms[atom_pos]) > 4:
-                    print('Atom name is too long for atom %d!' % i)
-                atomName = [' ', ' ', ' ', ' ']  # col 13-16 Atom Name
-                for j in range(len(self.atoms[atom_pos])):
-                    atomName[j] = self.atoms[atom_pos][j]
-                string = ''
-                string = string.join(atomName)
-                line = line + string
-
-                line = line + ' '  # Col 17 is alternate location indicator
-
-                line = line + ' ' + ' ' + chr(65 + e)  # Col 18-20 Residue Name
-
-                line = line + ' '  # Col 21 is empty
-
-                line = line + str(e + 1)  # Col 22 Chain ID
-
-                line = line + ' ' + ' ' + ' ' + str(e + 1)  # col 23-26 Residue sequence Number - Integer
-
-                line = line + ' '  # Col 27 for insertions of residues
-
-                line = line + ' ' + ' ' + ' '  # Col 28-30 are empty
-
-                x = [' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ']  # col 31-38 Residue sequence Number - real (8.3)
-                x_data = str(self.coords[atom_pos][0].round(3))
-                if len(x_data) == 0:
-                    print('x data is missing for atom %d!' % i)
-                for j in range(len(x_data)):
-                    x[7 - j] = x_data[-(j + 1)]
-                string = ''
-                string = string.join(x)
-                line = line + string
-
-                y = [' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ']  # col 39-46 Residue sequence Number - real (8.3)
-                y_data = str(self.coords[atom_pos][1].round(3))
-                if len(y_data) == 0:
-                    print('y data is missing for atom %d!' % i)
-                for j in range(len(y_data)):
-                    y[7 - j] = y_data[-(j + 1)]
-                string = ''
-                string = string.join(y)
-                line = line + string
-
-                z = [' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ']  # col 47-54 Residue sequence Number - real (8.3)
-                z_data = str(self.coords[atom_pos][2].round(3))
-                if len(z_data) == 0:
-                    print('z data is missing for atom %d!' % i)
-                for j in range(len(z_data)):
-                    z[7 - j] = z_data[-(j + 1)]
-                string = ''
-                string = string.join(z)
-                line = line + string
-
-                oc = [' ', ' ', '1', '.', '0', '0']  # col 55-60 Occupancy - real (6.2)
-                string = ''
-                string = string.join(oc)
-                line = line + string
-
-                tf = [' ', ' ', '0', '.', '0', '0']  # col 61-66 Temperature Factor - real (6.2)
-                string = ''
-                string = string.join(tf)
-                line = line + string
-
-                line = line + ' ' + ' ' + ' ' + ' ' + ' ' + ' '  # Col 67-72 are empty
-
-                line = line + ' ' + ' ' + ' ' + ' '  # Col 73-76 Segment identifier
-
-                if len(self.atoms[atom_pos]) > 2:
-                    print('Element Symbol is too long for atom %d!' % i)
-                es = [' ', ' ']  # col 77-78 Element Symbol
-                for j in range(len(self.atoms[atom_pos])):
-                    es[1 - j] = self.atoms[atom_pos][-(j + 1)]
-                string = ''
-                string = string.join(es)
-                line = line + string
-
-                line = line + '\n'
-
-                file.append(line)
-
-            file.append('TER\n')
-            if metal:
-                self.files = [file] + self.files
+    def _residueNames(self):
+        """Yield distinct PDB/MOL2 basenames, leaving room for MCPB's '1' suffix."""
+        used = set()
+        # Avoid names ending in 1: they can overwrite a final MOL2 file.
+        aliases = (prefix + number for prefix in 'MNOPQRSTUVWXYZABCDEFGHIJKL'
+                   for number in '23456789')
+        for index, group in enumerate(self.connected):
+            element = self.atoms[group[0]].upper()
+            if self.isMetal(element):
+                name = element
             else:
-                self.files.append(file)
+                name = ascii_uppercase[index] if index < len(ascii_uppercase) else None
+            if name is None or name in used:
+                name = next(aliases, None)
+                if name is None:
+                    raise ValueError('Too many fragments for unique MCPB residue names')
+            used.add(name)
+            yield name
+
+    @staticmethod
+    def _atomName(symbol, number):
+        """Keep atom names in four PDB columns, including large ligands."""
+        width = 4 - len(symbol)
+        if number < 10**width:
+            return f'{symbol}{number}'
+        # Continue past Cl99 / H999 with ClA0 / HA00, etc.
+        suffix = np.base_repr(number - 10**width + 10 * 36**(width - 1), base=36)
+        if len(suffix) > width:
+            raise ValueError(f'Too many {symbol} atoms for unique PDB names')
+        return symbol + suffix
 
     def writePDBFiles(self, path: str):
-        """
-        Write out PDB files
-
-        Parameters:
-            :param string path: file output path
-
-        Class variables:
-        """
-
-        self.path = path + '/'
-        self.hasMetal = False
-        chrstart = 65
-        atomid = 0
+        """Write each residue and the combined PDB in the same atom order."""
+        self.path = str(path) + '/'
+        self.metals, self.ligands, self.filenames, self.atomtypes = [], [], [], []
         atomids = {}
-        self.atomtypes = []
-        for i in range(len(self.files)):
-            if len(self.files[i]) == 2:  # single atom ligands need to be treated differently to work with MCPB.py
-                name = self.files[i][0].split()[-1].upper()
-                if name not in atomids.keys():
-                    atomids[name] = 0
-
-                atomid +=1
-                if self.isMetal(name):
-                    if name == 'B':
-                        chrstart = 67
-                    s = self.files[i][0][:7] + '{:>4}'.format(1) + ' ' + '{:<5}'.format(name) + '{:>3}'.format(name) + \
-                        self.files[i][0][20:]
-                    self.atomtypes.append(name)
-                    if [name + '.pdb', name] in self.metals:
-                        self.filenames.append(name + str(len(self.metals)) +'.pdb')
-                    else:
-                        self.filenames.append(name + '.pdb')
-                    self.hasMetal = True
-                    s = s.upper()
-                    self.metals.append([name + '.pdb', name])
-                else:
-                    s = self.files[i][0][:7] + '{:>4}'.format(1) + ' ' + '{:<5}'.format(name + str(atomids[name])) + '{:>3}'.format(chr(chrstart + i)) + \
-                        self.files[i][0][20:]
-                    self.atomtypes.append(name + str(atomids[name]))
-                    atomids[name] += 1
-                    self.filenames.append(chr(chrstart + i) + '.pdb')
-                    name = chr(chrstart + i)
-                    self.ligands.append([chr(chrstart + i) + '.pdb', chr(chrstart + i)])
-
-
-                f = open(self.path + '/' + name + '.pdb', 'w')
-                f.write(s)
-                f.write('TER')
-                f.close()
-
-            else:
-                self.filenames.append(chr(chrstart + i) + '.pdb')
-                f = open(path + '/' + chr(chrstart + i) + '.pdb', 'w')
-                for line in self.files[i]:
-                    if 'TER' in line:
-                        f.write('END')
-                    else:
-                        name = line.split()[-1].upper()
-                        if name not in atomids.keys():
-                            atomids[name] = 0
-
-                        atomids[name] += 1
-                        atomid += 1
-                        f.write(line[:7] + '{:>4}'.format(atomid) + ' ' + '{:<5}'.format(
-                            line[11:16].strip() + str(atomids[name])) + line[17:])
-                        self.atomtypes.append(name + str(atomids[name]))
-                f.close()
-                self.ligands.append([chr(chrstart + i) + '.pdb', chr(chrstart + i)])
-        tmp = []
-        atomid = 0
-        for i in range(len(self.filenames)):
-            f = open(path + '/' + self.filenames[i], 'r')
-            for line in f:
-                if 'TER' in line:
-                    continue
-                elif 'END' in line:
-                    continue
-                else:
-                    atomid += 1
-                    tmp.append(line[:7] + '{:>4}'.format(atomid) + line[11:])
-            f.close()
-        f = open(path + '/' + 'Full_PDB.pdb', 'w')
-        for i in range(len(tmp)):
-            f.write(tmp[i])
-        f.write('END')
-        f.close()
+        with open(Path(path) / 'Full_PDB.pdb', 'w') as full:
+            for name, records in zip(self._residueNames(), self.files):
+                filename = name + '.pdb'
+                self.filenames.append(filename)
+                single = len(records) == 2
+                metal = single and self.isMetal(records[0][76:78].strip())
+                fragments = self.metals if metal else self.ligands
+                fragments.append([filename, name])
+                with open(Path(path) / filename, 'w') as fragment:
+                    for line in records[:-1]:
+                        symbol = line[76:78].strip()
+                        element = symbol.upper()
+                        if metal:
+                            label = element
+                            line = line.upper()
+                        else:
+                            number = atomids.get(element, 0 if single else 1)
+                            label = self._atomName(element if single else symbol, number)
+                            atomids[element] = number + 1
+                        self.atomtypes.append(label)
+                        serial = len(self.atomtypes)
+                        if serial > 99999:
+                            raise ValueError('Too many atoms for PDB serial numbers')
+                        record = f' {label:<4} {name:>3}' + line[20:]
+                        fragment.write(f'HETATM{1 if single else serial:5}' + record)
+                        full.write(f'HETATM{serial:5}' + record)
+                    fragment.write('TER' if single else 'END')
+            full.write('END')
+        self.hasMetal = bool(self.metals)
         self.writeFilenames(path)
 
     def writeMol2Files(self):
-        """
-        Write out mol2 files
-
-        Parameters:
-
-        Class variables:
-        """
-
-        print('Reading charges from {}\n'.format(self.path + 'chargeMap.dat'))
-
-        self.charges = []
+        """Match charges to residues by name. Distinct ions may share an element."""
+        with open(Path(self.path) / 'chargeMap.dat') as source:
+            rows = [line.split() for line in source if line.strip()]
+        names = [Path(filename).stem for filename in self.filenames]
+        if (len(rows) != len(names) or any(len(row) != 2 for row in rows)
+                or {row[0] for row in rows} != set(names)):
+            raise ValueError('chargeMap.dat must supply exactly one charge for each fragment: '
+                             + ', '.join(names))
+        charges = dict(rows)
+        self.charges = [[name, charges[name]] for name in names]
         self.molNotCreated = []
         atomindex = 0
-        f = open(self.path + '/chargeMap.dat', 'r')
-        for line in f:
-            self.charges.append(line.split())
-        f.close()
-        for i in range(len(self.files)):
-
-            print(self.charges[i])
-            if len(self.files[i]) == 2:  # single atom ligands need to be treated differently to work with MCPB.py
-                name = self.files[i][0].split()[-1]
-                atomlabel = self.files[i][0].split()[2].upper()
-                if not self.isMetal(name):
-                    atomtype = name
-                    name = self.charges[i][0]
-                    atomlabel = self.atomtypes[atomindex]
-                    metal = False
-                else:
-                    metal = True
-                    name = name.upper()
-                    atomtype = name.upper()
-                    print('Metal atom found: {}, assigning charge {}'.format(name, self.charges[i][1]))
-                coords = self.files[i][0].split()[6:9]
-                self.createMol2_new(name, coords=coords, charge=float(self.charges[i][1]),
-                                    index='', atomtype = atomtype, atomlabel = atomlabel)  # this index should allow for the parsing multiple metals and fix a bug with the ID not being found for mcpb
+        for index, records in enumerate(self.files):
+            name, charge = self.charges[index]
+            if len(records) == 2:
+                line = records[0]
+                element = line[76:78].strip()
+                coords = [line[i:i + 8] for i in (30, 38, 46)]
+                atomtype = element.upper() if self.isMetal(element) else element
+                # Each metal is a separate residue, but the atom label and
+                # type must still name the chemical element, e.g. M2-FE.
+                self.createMol2_new(name, coords, float(charge),
+                                    atomtype=atomtype, atomlabel=self.atomtypes[atomindex])
             else:
-                self.molNotCreated.append(self.charges[i])
-            atomindex = atomindex + len(self.files[i]) - 1
+                self.molNotCreated.append(self.charges[index])
+            atomindex += len(records) - 1
 
     def createMol2_new(self, name: str, coords: list, charge: float = -1, index: str = '', atomtype: str = '', atomlabel: str = ''):
         """
@@ -535,7 +383,7 @@ USER_CHARGES
                           atomtype + index, name, charge, name + index))
         f.close()
 
-    def createFinalMol2(self, path: str):
+    def createFinalMol2(self, path: str, resp_stage=None):
         """
         Create final mol2 files for tleap, using the charges from the RESP calculation
 
@@ -547,8 +395,16 @@ USER_CHARGES
         print('Changing charges')
         if self.filenames == []:
             self.readFilenames(path + '/MCPB_setup')
-        self.readRESP(path + '/orca_calculations')
+        self.readRESP(path + '/orca_calculations', stage=resp_stage)
         self.readMAP(path + '/MCPB_setup')
+        order_path = Path(self.path) / 'Connections_old'
+        if order_path.is_file():
+            order = [int(i) for i in order_path.read_text().split()]
+            if sorted(order) != list(range(len(self.charges))):
+                raise ValueError('RESP charges do not match the atoms in Connections_old')
+            self.charges = [self.charges[i] for i in order]
+        if [row[0] for row in self.map] != list(range(1, len(self.charges) + 1)):
+            raise ValueError('MCPB fingerprint does not cover every RESP atom. Check metal-site connectivity.')
         self.chargeChanger = ChargeChanger()
         for name in self.filenames:
             fname = name.split('.')[0]
@@ -618,7 +474,7 @@ USER_CHARGES
             fout.close()
             fin.close()
 
-    def readRESP(self, path: str):
+    def readRESP(self, path: str, stage=None):
         """
         Read RESP charges generated by Multiwfn and saved in orca_freq.molden.chg
 
@@ -628,38 +484,30 @@ USER_CHARGES
         Class variables:
             - self.charges = contains the RESP charges generated by Multiwfn
         """
-        if self.hasMetal:
-            if not os.path.exists(path + '/freq/orca_freq.molden.chg'):
-                shutil.copyfile(path + '/freq/orca_freq.chg',path + '/freq/orca_freq.molden.chg')
-            filepath = path + '/freq/orca_freq.molden.chg'
-        else:
-            if not os.path.exists(path + '/opt/orca_opt.molden.chg'):
-                shutil.copyfile(path + '/opt/orca_opt.chg',path + '/opt/orca_opt.molden.chg')
-            filepath = path + '/opt/orca_opt.molden.chg'
-        f = open(filepath, 'r')
-        self.charges = []
-        iterator = 0
-        for line in f:
-            iterator += 1
-            self.charges.append([iterator, line.split()[0], line.split()[-1]])
-        f.close()
+        # In fragment mode the full structure has an OPT but no FREQ.
+        stages = ('freq', 'opt') if self.hasMetal else ('opt',)
+        if stage is not None:
+            stages = (stage,)
+        for stage in stages:
+            stem = Path(path) / stage / f'orca_{stage}'
+            for ending in ('.molden.chg', '.chg'):
+                filepath = stem.with_suffix(ending)
+                if filepath.is_file():
+                    with filepath.open() as source:
+                        rows = [line.split() for line in source if line.strip()]
+                    self.charges = [[i, row[0], row[-1]] for i, row in enumerate(rows, 1)]
+                    return
+        raise FileNotFoundError(f'No ORCA RESP charge file found in {path}')
 
     def readMAP(self, path: str):
-        """
-        Read Map generated by MCPB for atom types from fingerprint
-
-        Parameters:
-            :param string path: path to where map file is located
-
-        Class variables:
-        """
-        f = open(path + '/LIG_standard.fingerprint', 'r')
+        """Read MCPB atom types by explicit PDB serial, excluding LINK records."""
         self.map = []
-        iterator = 0
-        for line in f:
-            iterator += 1
-            self.map.append([iterator, line.split()[0], line.split()[-1]])
-        f.close()
+        with open(Path(path) / 'LIG_standard.fingerprint') as source:
+            for line in source:
+                fields = line.split()
+                if fields and fields[0] != 'LINK':
+                    self.map.append([int(fields[1]), fields[0], fields[-1]])
+        self.map.sort(key=lambda entry: entry[0])
 
     def isMetal(self, string: str) -> bool:
         """
@@ -706,28 +554,16 @@ USER_CHARGES
 
         Class variables:
         """
-        if not self.files:
-            print('Could not create file, no connectivity available\n')
-            return
-        tmp = [atomid for chain in self.connected for atomid in chain]
-        try:
-            f = open(path + '/input.xyz', 'w')
-            f.write(str(len(tmp)) + '\n')
-            f.write('Modified XYZ file for MCPB.py - PyConSolv\n')
-            for chain in self.files:
-                for el in chain:
-                    if 'TER' in el:
-                        continue
-                    elif 'END' in el:
-                        continue
-                    else:
-                        f.write('{:<2} {:>.8f} {:>.8f} {:>.8f}\n'.format(el.split()[2], float(el.split()[6]),
-                                                                         float(el.split()[7]), float(el.split()[8])))
-            f.close()
-            print('Created new optimized input.xyz file')
-        except:
-            print('Could not create new XYZ file\n')
-            return
+        if not self.connected:
+            raise ValueError('Cannot write input.xyz without connectivity')
+        # Keep the original precision for QM calculations, independent of
+        # the 3-decimal PDB representation used by Amber.
+        with open(Path(path) / 'input.xyz', 'w') as output:
+            output.write(f'{len(self.atoms)}\nModified XYZ file for MCPB.py - PyConSolv\n')
+            for group in self.connected:
+                for atom in group:
+                    xyz = ' '.join(f'{value:.14g}' for value in self.coords[atom])
+                    output.write(f'{self.atoms[atom]:<2} {xyz}\n')
 
     def prepareInput(self, inputfile: str):
         """
@@ -763,7 +599,7 @@ USER_CHARGES
         """
         f = open(path + '/filenames.restart', 'r')
         for line in f:
-            self.filenames.append(line)
+            self.filenames.append(line.strip())
         f.close()
 
     def writeFilenames(self, path: str):
@@ -789,10 +625,13 @@ USER_CHARGES
 
         Class variables:
         """
-        f = open(path + '/metalConnections', 'w')
-        for bond in self.metalBonds:
-            f.write(bond + '\n')
-        f.close()
+        order = [atom for group in self.connected for atom in group]
+        pdb_index = {atom: i for i, atom in enumerate(order)}
+        with open(Path(path) / 'metalConnections', 'w') as output:
+            for bond in self.metalBonds:
+                first, _, second = bond.split()
+                a, b = pdb_index[int(first)], pdb_index[int(second)]
+                output.write(f'{a} @{self.atomtypes[b]} {b}\n')
 
     def writeConnections(self, path: str):
         """

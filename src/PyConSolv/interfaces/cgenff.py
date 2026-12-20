@@ -30,9 +30,12 @@ class CGenFFInterface:
         base = os.path.splitext(os.path.basename(mol2_file))[0]
         str_file = os.path.join(output_dir, base + '.str')
 
-        cmd = '{} {} -o {}'.format(self.cgenff_path, mol2_file, str_file)
-        calc = subprocess.run([cmd], shell=True, cwd=output_dir)
-        if calc.returncode != 0:
+        # CGenFF writes the CHARMM stream to stdout by default (-f for file).
+        if os.path.isfile(str_file):
+            os.remove(str_file)
+        calc = subprocess.run([self.cgenff_path, '-f', os.path.abspath(str_file),
+                               os.path.abspath(mol2_file)], cwd=output_dir)
+        if calc.returncode != 0 or not os.path.isfile(str_file):
             print(Color.RED + 'CGenFF failed for {}'.format(mol2_file) + Color.END)
             self.status = 0
             return ''

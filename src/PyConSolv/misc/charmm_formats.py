@@ -139,7 +139,8 @@ def mergePRM(files: list, out_path: str) -> str:
                 if not tokens:
                     merged[section].append(line)
                     continue
-                key = tuple(tokens[:4 if section != 'NONBONDED' else 1])
+                # CHARMM permits multiple Fourier terms per dihedral type.
+                key = tuple(tokens)
                 if key in seen[section]:
                     continue
                 seen[section].add(key)
@@ -287,11 +288,22 @@ def readNonbondedLJ(prm_path: str) -> dict:
     return out
 
 
+def atomName(element: str, index: int) -> str:
+    """Unique four-column PDB name for a one-based XYZ index."""
+    name = f'{element.upper()}{index}'
+    if len(name) <= 4:
+        return name
+    # Q is not an element symbol, so the fallback cannot collide.
+    if index > 4095:
+        raise ValueError('CHARMM solute atom names support up to 4095 atoms')
+    return f'Q{index:03X}'
+
+
 def xyzToCharmmPDB(xyz_path: str, pdb_path: str, resname: str = 'LIG',
                    segid: str = 'LIG') -> str:
     """Convert a PyConSolv XYZ file to a CHARMM-compatible PDB.
 
-    CHARMM truncates atom names to 4 characters and expects a segid in
+    CHARMM limits atom names to 4 characters and expects a segid in
     columns 73-76. Each atom gets a unique name (element + index).
     """
     from .inputparser import XYZ
@@ -306,7 +318,7 @@ def xyzToCharmmPDB(xyz_path: str, pdb_path: str, resname: str = 'LIG',
                                                  xyz.coords[:, 0],
                                                  xyz.coords[:, 1],
                                                  xyz.coords[:, 2]), start=1):
-            name = '{}{}'.format(elem, i)[:4]
+            name = atomName(elem, i)
             f.write('ATOM  {:>5d} {:<4s} {:<3s} {:>4d}    '
                     '{:>8.3f}{:>8.3f}{:>8.3f}  1.00  0.00      {:<4s}{:>2s}\n'.format(
                         i, name, resname[:3], 1, x, y, z, segid[:4], elem))

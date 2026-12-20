@@ -121,12 +121,18 @@ class TleapAdder:
                         flag = 3
                         continue
                 elif self.stype == 'counterion':
-                    if 'saveamberparm LIG LIG_dry.prmtop LIG_dry.inpcrd' in line:
+                    # Drop automatic neutralization when an explicit ion was requested.
+                    fields = line.lower().split()
+                    if fields and fields[0] in ('addions', 'addions2', 'addionsrand'):
+                        continue
+                    if fields and fields[0] == 'solvatebox':
+                        f.write(line)
                         f.write('addions {} {} {}\n'.format(solutename, self.item, amount))
                         flag = 3
+                        continue
                 f.write(line)
             f.close()
-            return 1
+            return int(flag == 3)
         except:
             print('File write error')
             return 0
@@ -195,8 +201,8 @@ class TleapAdder:
         if self.status == 0:
             return 0
         if item != 'custom':
-            if 'Water' not in item:
-                self.status = self.copyfiles(path)
+            if 'Water' not in item and not self.amberNative:
+                self.copyfiles(path)
         if self.status == 0:
             print('Error: Tleap file not modified!\n')
             return 0

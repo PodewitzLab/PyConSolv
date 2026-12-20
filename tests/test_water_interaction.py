@@ -23,7 +23,7 @@ SCF iterations converged.
 
 FINAL SINGLE POINT ENERGY      {energy:.10f}
 
-... lots of footer omitted ...
+****ORCA TERMINATED NORMALLY****
 """
 
 
@@ -34,17 +34,8 @@ def fake_orca(energy_map):
     energy_map: dict mapping input-file basename -> Hartree energy.
     """
     def _run(args, **kwargs):
-        cmd = args[0] if isinstance(args, list) else args
-        parts = cmd.split('>')
-        out_path = parts[1].strip() if len(parts) > 1 else None
-        # The .inp lives in the command between the orca binary and the '>'.
-        left = parts[0].strip().split()
-        inp_path = left[-1]
-        cwd = kwargs.get('cwd', '.')
-        if not os.path.isabs(out_path):
-            out_path = os.path.join(cwd, out_path)
-        if not os.path.isabs(inp_path):
-            inp_path = os.path.join(cwd, inp_path)
+        inp_path = args[1]
+        out_path = kwargs['stdout'].name
         base = os.path.splitext(os.path.basename(inp_path))[0]
         # Resolve the energy: exact basename match, or first matching prefix.
         if base in energy_map:
@@ -118,7 +109,7 @@ class TestRunORCA(unittest.TestCase):
             wic = WaterInteractionCharges(d)
             inp = write(os.path.join(d, 'x.inp'), 'dummy')
             with mock.patch('subprocess.run',
-                            return_value=mock.Mock(returncode=0)):
+                            side_effect=fake_orca({})):
                 out = wic.runORCA(inp)
             self.assertTrue(out.endswith('x.out'))
 
@@ -175,7 +166,7 @@ class TestRunBatch(unittest.TestCase):
             calls = []
 
             def tracking(args, **kwargs):
-                calls.append(args[0] if isinstance(args, list) else args)
+                calls.append(args[1])
                 return fake_orca(energies)(args, **kwargs)
 
             with mock.patch('subprocess.run', side_effect=tracking):

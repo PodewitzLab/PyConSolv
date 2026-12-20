@@ -235,7 +235,7 @@ class ParameterChecker:
         ba = p[0] - p[1]
         bc = p[2] - p[1]
         cosine_angle = np.dot(ba, bc) / (np.linalg.norm(ba) * np.linalg.norm(bc))
-        angle = np.arccos(cosine_angle)
+        angle = np.arccos(np.clip(cosine_angle, -1.0, 1.0))
         return np.round(np.degrees(angle), 2)
 
     def dihedralCalculator(self, p):
@@ -268,6 +268,15 @@ class ParameterChecker:
         """
         self.readFingerprint()
         self.readXYZ()
+        # Fingerprint serials follow PDB order, which can differ from ORCA
+        # for the full system in fragment mode.
+        from pathlib import Path
+        order = Path(self.xyzfile).with_name('Connections_old')
+        if order.is_file():
+            indices = [int(i) for i in order.read_text().split()]
+            if sorted(indices) != list(range(len(self.xyz))):
+                raise ValueError('Invalid MCPB atom order')
+            self.xyz = [self.xyz[i] for i in indices]
         self.readFrcmod()
         self.removeUseless()
         self.checkBonds()

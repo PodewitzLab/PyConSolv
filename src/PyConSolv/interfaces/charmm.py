@@ -1,9 +1,11 @@
 import os
+import shutil
+import subprocess
 
 import numpy as np
 
 from .cgenff import CGenFFInterface
-from .fftk import FFTKBondedInterface, parseOrcaHessian
+from .fftk import FFTKBondedInterface, parseOrcaHessian, metalTypes
 from .packmol import PackmolInterface
 from .charmm_builder import CharmmBuilder
 from ..misc import charmm_formats
@@ -32,6 +34,7 @@ class CharmmInterface:
         self.packmol = PackmolInterface(packmol_cmd=packmol_cmd)
         self.builder = CharmmBuilder(workdir=path)
 
+        self.base_files = []
         self.rtf_files = []
         self.prm_files = []
         self.psf = None
@@ -43,6 +46,19 @@ class CharmmInterface:
     def checkDependencies(self) -> bool:
         ok = self.cgenff.checkpath()
         ok = self.packmol.checkpath() and ok
+        if not shutil.which('antechamber'):
+            print('Antechamber not found in PATH')
+            ok = False
+        if not ok:
+            return False
+        # A CGenFF stream only contains additions to the parent force field.
+        base = os.environ.get('CHARMM_TOPPAR', '')
+        self.base_files = [os.path.join(base, name) for name in
+                           ('top_all36_cgenff.rtf', 'par_all36_cgenff.prm',
+                            'toppar_water_ions.str')]
+        for path in self.base_files:
+            if not base or not os.path.isfile(path):
+                raise FileNotFoundError(f'Set CHARMM_TOPPAR to the directory containing {path}')
         self.status = 1 if ok else 0
         return ok
 
@@ -67,12 +83,81 @@ class CharmmInterface:
         self.cgenff_penalties = penalties
         bad = {k: v for k, v in penalties.items() if v > 50}
         if bad:
-            print(Color.YELLOW + 'CGenFF penalties > 50 (will be refined by '
-                                  'Seminario/FFTK): {}'.format(bad) + Color.END)
+            print(Color.YELLOW + 'Review CGenFF penalties > 50: {}'.format(bad) + Color.END)
 
         self.rtf_files.append(rtf_path)
         self.prm_files.append(prm_path)
         return rtf_path, prm_path
+
+    def assembleSolute(self, xyz, pdb_file, metal_bonds, charge):
+        """Parametrize each disconnected organic ligand and form one LIG residue.
+
+        The metal centers must not enter Antechamber or CGenFF. Keep globally
+        unique atom labels throughout, including when a ligand is reordered.
+        """
+        names = [charmm_formats.atomName(el, i+1) for i, el in enumerate(xyz.atoms)]
+        lookup = {name: i for i, name in enumerate(names)}
+        with open(pdb_file) as f:
+            records = [line for line in f if line.startswith('ATOM')]
+        xyz.connectedCompponents()
+        metals = [i for i, element in enumerate(xyz.atoms) if xyz.isMetal(element)]
+        types = metalTypes(xyz.atoms, metals)
+        atoms = {i: (types[i], 0.0) for i in metals}
+        bonds = {tuple(sorted(pair)) for pair in metal_bonds}
+        impropers = []
+        for n, component in enumerate(xyz.connected, 1):
+            if component[0] in metals:
+                continue
+            if len(component) == 1 and xyz.atoms[component[0]].upper() == 'CL':
+                atoms[component[0]] = ('CLA', -1.0)
+                continue
+            stem = os.path.join(self.path, f'ligand_{n}')
+            with open(stem + '.pdb', 'w') as pdb:
+                for j, i in enumerate(component, 1):
+                    pdb.write(f'ATOM  {j:5d}' + records[i][11:])
+                pdb.write('END\n')
+            mol2 = stem + '.mol2'
+            if os.path.isfile(mol2):
+                os.remove(mol2)
+            with open(stem + '.log', 'w') as log:
+                calc = subprocess.run(
+                    ['antechamber', '-fi', 'pdb', '-fo', 'mol2', '-i', stem + '.pdb',
+                     '-o', mol2, '-at', 'sybyl', '-an', 'n', '-pf', 'y'],
+                    cwd=self.path, stdout=log, stderr=subprocess.STDOUT)
+            if calc.returncode != 0 or not os.path.isfile(mol2):
+                raise RuntimeError(f'Ligand conversion failed. See {stem}.log')
+            rtf, _ = self.generateLigandParams(mol2)
+            if not rtf:
+                raise RuntimeError(f'CGenFF failed for {mol2}')
+            ligand = charmm_formats.readRTFAtoms(rtf)
+            if sorted(a[0].upper() for a in ligand) != sorted(names[i] for i in component):
+                raise ValueError(f'CGenFF changed atom names or introduced extra sites in {rtf}')
+            for name, kind, q in ligand:
+                atoms[lookup[name.upper()]] = (kind, q)
+            with open(rtf) as f:
+                for line in f:
+                    fields = line.split('!', 1)[0].upper().split()
+                    if not fields:
+                        continue
+                    if fields[0] in ('BOND', 'DOUBLE', 'TRIPLE'):
+                        for a, b in zip(fields[1::2], fields[2::2], strict=True):
+                            bonds.add(tuple(sorted((lookup[a], lookup[b]))))
+                    elif fields[0].startswith(('IMPR', 'IMPH')):
+                        impropers.append(' '.join(fields))
+
+        rtf_path = os.path.join(self.path, 'LIG.rtf')
+        with open(rtf_path, 'w') as f:
+            f.write(f'* PyConSolv solute\n*\n36 1\nRESI LIG {charge:.4f}\nGROUP\n')
+            for i, name in enumerate(names):
+                kind, q = atoms[i]
+                f.write(f'ATOM {name} {kind} {q:.6f}\n')
+            for a, b in sorted(bonds):
+                f.write(f'BOND {names[a]} {names[b]}\n')
+            for line in impropers:
+                f.write(line + '\n')
+            f.write('END\n')
+        self.rtf_files = [rtf_path]
+        return rtf_path, [atoms[i][0] for i in range(len(names))], sorted(bonds), metals
 
     def applyRESPCharges(self, rtf_path: str, resp_charges: list,
                           atom_names: list = None,
@@ -91,6 +176,60 @@ class CharmmInterface:
             atom_order=atom_names,
             target_total=target_total,
         )
+
+    def fitMetalCenters(self, xyz, hessian, types, bonds, metals, fragment=None):
+        """Project metal terms using full-structure CGenFF types, omitting caps."""
+        from itertools import combinations
+        neighbours = [set() for _ in types]
+        for a, b in bonds:
+            neighbours[a].add(b)
+            neighbours[b].add(a)
+        angles = [(a, b, c) for b, adjacent in enumerate(neighbours)
+                  for a, c in combinations(sorted(adjacent), 2)]
+        metal_set = set(metals)
+        # CHARMM wildcards only match the ends of a dihedral. Enumerate
+        # exact type tuples, including torsions with a terminal metal.
+        torsions = set()
+        for b, c in bonds:
+            for a in neighbours[b] - {c}:
+                for d in neighbours[c] - {b, a}:
+                    indices = (a, b, c, d)
+                    if metal_set.intersection(indices):
+                        kinds = tuple(types[i] for i in indices)
+                        torsions.add(min(kinds, kinds[::-1]))
+        if torsions:
+            path = os.path.join(self.path, 'metal_torsions.prm')
+            with open(path, 'w') as f:
+                f.write('* Zero force for metal torsions\n*\nDIHEDRALS\n')
+                for kinds in sorted(torsions):
+                    f.write(' '.join(kinds) + ' 0.0 1 0.0\n')
+                f.write('END\n')
+            self.prm_files.append(path)
+
+        if fragment is not None:
+            geometry, indices = fragment
+            if len(indices) != len(geometry.atoms):
+                raise ValueError('Fragment atom mapping has the wrong length')
+            mapped = {}
+            for i, original in enumerate(indices):
+                if original is None:
+                    continue
+                if (not 0 <= original < len(xyz.atoms) or original in mapped or
+                        geometry.atoms[i].upper() != xyz.atoms[original].upper()):
+                    raise ValueError('Inconsistent fragment atom mapping')
+                mapped[original] = i
+            try:
+                bonds = [tuple(mapped[x] for x in pair) for pair in bonds
+                         if metal_set.intersection(pair)]
+                angles = [tuple(mapped[x] for x in triple) for triple in angles
+                          if metal_set.intersection(triple)]
+                metals = [mapped[x] for x in metals]
+            except KeyError as exc:
+                raise ValueError('Fragment excludes a metal bond or angle. Increase --radius') from exc
+            types = [types[i] if i is not None else 'H' for i in indices]
+            xyz = geometry
+        self.generateMetalParams(xyz.coords, list(xyz.atoms), hessian,
+                                 bonds, angles, metals, types)
 
     def generateMetalParams(self, xyz_coords_ang, elements: list,
                             hessian_file: str,
@@ -137,7 +276,7 @@ class CharmmInterface:
     def buildPSF(self, pdb_file: str, metal_bonds: list = None,
                  basename: str = 'system') -> tuple:
         """Assemble the solute PSF via ParmEd."""
-        self.builder.loadParameters(self.rtf_files, self.prm_files)
+        self.builder.loadParameters(self.base_files + self.rtf_files, self.prm_files)
         self.builder.loadStructure(pdb_file, self.rtf_files)
         if metal_bonds:
             self.builder.addMetalBonds(metal_bonds)
@@ -159,10 +298,15 @@ class CharmmInterface:
             print(Color.RED + 'No PSF/PDB built yet' + Color.END)
             return '', ''
 
+        if solvent_name.lower() not in ('water', 'tip3p') or (cation, anion) != ('SOD', 'CLA'):
+            raise ValueError('CHARMM solvation supports TIP3P water with NaCl')
         if solvent_pdbs is None:
             solvent_pdbs = [os.path.join(DB_DIR, 'water_tip3p.pdb')]
         ion_pdbs = None
-        if concentration > 0:
+        charge = sum(atom.charge for atom in self.builder.structure.atoms)
+        if not np.isclose(charge, round(charge), atol=1e-4):
+            raise ValueError('CHARMM solute charge is not integral')
+        if concentration > 0 or round(charge):
             ion_pdbs = [os.path.join(DB_DIR, 'ion_sod.pdb'),
                         os.path.join(DB_DIR, 'ion_cla.pdb')]
 
@@ -174,7 +318,8 @@ class CharmmInterface:
             solvent_name=solvent_name,
             ion_pdbs=ion_pdbs,
             ion_concentration=concentration,
-            output_pdb='solvated.pdb',
+            output_pdb='packed.pdb',
+            solute_charge=round(charge),
         )
         if not packed:
             return '', ''
@@ -184,4 +329,4 @@ class CharmmInterface:
         return self.builder.attachSolvatedBox(packed,
                                               solvent_rtf_files,
                                               solvent_prm_files,
-                                              basename='solvated')
+                                              basename='solvated', box=self.packmol.box)

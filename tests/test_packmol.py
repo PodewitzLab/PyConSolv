@@ -105,10 +105,15 @@ class TestPackmolFunctions(unittest.TestCase):
             water = write(os.path.join(d, 'w.pdb'), SOLUTE_PDB)  # stand-in
             iface = PackmolInterface()
             with mock.patch('subprocess.run') as run:
-                run.return_value = mock.Mock(returncode=0)
-                # fabricate expected output so isfile() check passes
                 out = os.path.join(d, 'solvated.pdb')
-                write(out, 'ATOM\n')
+                write(out, 'STALE')
+                run.return_value = mock.Mock(returncode=0)
+                self.assertEqual(iface.buildBox(solute, [water], d, padding=5.0), '')
+
+                def pack(*args, **kwargs):
+                    write(out, 'ATOM\n')
+                    return mock.Mock(returncode=0)
+                run.side_effect = pack
                 result = iface.buildBox(solute, [water], d, padding=5.0,
                                         solvent_name='water')
             self.assertEqual(result, out)
