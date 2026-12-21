@@ -128,7 +128,7 @@ class PyConSolv:
         self.hasMetal = False
         self.restarter = None
         self.path = path
-        self.inputpath = '/'.join(path.split('/')[:-1])
+        self.inputpath = str(Path(path).parent)
         if not path.lower().endswith('.xyz'):
             raise ValueError('Expected an XYZ file')
         self.inputFile = 'input.xyz'
@@ -247,6 +247,10 @@ class PyConSolv:
             amount = int(input('Number of counterions: '))
         if ion not in self.counterIonsImplemented or type(amount) is not int or amount <= 0:
             raise ValueError('Provide a supported counterion and positive integer counterion_count')
+        if ion not in ionlib().ionsinAmber:
+            print('Warning: tleap may greatly overestimate the space needed for a '
+                  'polyatomic counterion. Check box dimensions and solvent count '
+                  'before MD. The requested box padding is added on top of this space.')
         if ion == 'custom' and self.qm_backend == 'pyscf':
             raise ValueError('Custom ion generation requires ORCA')
         if ion == 'custom':
@@ -354,9 +358,9 @@ class PyConSolv:
                                 self.MCPB + '/{}.mol2'.format(solvname))
 
         if self.counterIon == 'custom':
-            shutil.copyfile('/'.join(self.ionParamPath.split('/')[:-1]) + '/CTI_param/CTI.frcmod',
+            shutil.copyfile(str(Path(self.ionParamPath).parent) + '/CTI_param/CTI.frcmod',
                             self.MCPB + '/CTI.frcmod')
-            shutil.copyfile('/'.join(self.ionParamPath.split('/')[:-1]) + '/CTI_param/CTI.mol2',
+            shutil.copyfile(str(Path(self.ionParamPath).parent) + '/CTI_param/CTI.mol2',
                             self.MCPB + '/CTI.mol2')
         elif self.counterIon == '':
             pass

@@ -256,7 +256,9 @@ class XYZ:
 
     def _residueNames(self):
         """Yield distinct PDB/MOL2 basenames, leaving room for MCPB's '1' suffix."""
-        used = set()
+        # Reserve B when boron occurs so LEaP fragment variables cannot
+        # shadow the element. Do not infer a boron force field from its name.
+        used = {'B'} if any(atom.upper() == 'B' for atom in self.atoms) else set()
         # Avoid names ending in 1: they can overwrite a final MOL2 file.
         aliases = (prefix + number for prefix in 'MNOPQRSTUVWXYZABCDEFGHIJKL'
                    for number in '23456789')
@@ -535,7 +537,7 @@ USER_CHARGES
 
         Class variables:
         """
-        path = '/'.join(inputfile.split('/')[:-1])
+        path = str(Path(inputfile).parent)
         self.readXYZ(inputfile)
         self.calculateDistanceMatrix()
         self.generateAdjacencyMatrix()
@@ -575,7 +577,7 @@ USER_CHARGES
 
         Class variables:
         """
-        path = '/'.join(inputfile.split('/')[:-1])
+        path = str(Path(inputfile).parent)
         try:
             shutil.copyfile(inputfile, path + '/input.xyz.original')
         except:

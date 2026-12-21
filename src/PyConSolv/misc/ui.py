@@ -11,6 +11,43 @@ from rdkit.Chem import Draw
 from .inputparser import XYZ
 
 
+def show_structure(window, filename):
+    """Open a rotatable view of the input geometry, independent of RDKit's 2D layout."""
+    from tkinter.messagebox import showerror
+
+    if filename.lower().endswith('.pdb'):
+        mol = Chem.MolFromPDBFile(filename, removeHs=False, sanitize=False)
+    else:
+        mol = Chem.MolFromXYZFile(filename)
+    if mol is None or not mol.GetNumConformers() or not mol.GetNumAtoms():
+        showerror('3D preview', f'No coordinates in {filename}', parent=window)
+        return
+    xyz = mol.GetConformer().GetPositions()
+    view = Toplevel(window)
+    view.title(f'{os.path.basename(filename)} - drag to rotate')
+    fig = Figure(figsize=(6, 6))
+    ax = fig.add_subplot(projection='3d')
+    for bond in mol.GetBonds():
+        pair = xyz[[bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()]]
+        ax.plot(*pair.T, color='0.65', linewidth=1.5)
+    colors = {'O': 'firebrick', 'C': '0.2', 'H': '0.65', 'N': 'royalblue',
+              'S': 'goldenrod', 'Cl': 'green', 'F': 'teal'}
+    for atom, pos in zip(mol.GetAtoms(), xyz):
+        el = atom.GetSymbol()
+        ax.scatter(*pos, color=colors.get(el, 'darkviolet'), s=25 if el == 'H' else 80)
+        if el != 'H':
+            ax.text(*pos, f' {el}{atom.GetIdx()+1}', fontsize=9)
+    radius = max(1., np.ptp(xyz, axis=0).max() * 0.6)
+    for axis, center in zip((ax.set_xlim, ax.set_ylim, ax.set_zlim),
+                            (xyz.min(axis=0) + xyz.max(axis=0)) / 2):
+        axis(center - radius, center + radius)
+    ax.set_box_aspect((1, 1, 1))
+    ax.set_axis_off()
+    view.canvas = FigureCanvasTkAgg(fig, master=view)
+    view.canvas.get_tk_widget().pack(fill=BOTH, expand=True)
+    view.canvas.draw()
+
+
 class GUI:
     def __init__(self, window, path: str, files: list):
         """
@@ -38,6 +75,8 @@ class GUI:
         self.box.pack()
         self.button = Button(window, text="Assign Charge", command=self.getValue)
         self.button.pack()
+        Button(window, text="View 3D", command=lambda: show_structure(
+            window, os.path.join(self.path, self.files[self.structureid]))).pack()
         self.plot(self.path + '/' + self.files[0])
         self.structureid = 0
         self.charges = np.zeros(len(self.files))
@@ -186,6 +225,9 @@ class FragmentReviewGUI:
         # Button frame
         self.button_frame = Frame(window)
         self.button_frame.pack(pady=10)
+
+        Button(self.button_frame, text="View 3D",
+               command=lambda: show_structure(window, str(filepath))).pack(side=LEFT, padx=10)
 
         # Confirm button
         self.confirm_button = Button(self.button_frame, text="Confirm & Continue",

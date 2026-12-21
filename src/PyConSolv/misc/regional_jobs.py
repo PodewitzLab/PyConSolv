@@ -36,7 +36,11 @@ def executable_key(names):
     tools = {}
     for name in names:
         name = os.fspath(name)
-        path = shutil.which(name)
+        if name in ('orca', 'orca_2mkl', 'orca_vpot', 'orca_mm'):
+            from ..interfaces.calculate import orca_executable
+            path = orca_executable(name)
+        else:
+            path = shutil.which(name)
         tools[name] = (dict(path=str(Path(path).resolve()), sha256=file_digest(path))
                        if path else None)
     return tools
