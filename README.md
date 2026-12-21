@@ -5,17 +5,21 @@
 
 PyConSolv prepares metal complexes and organic solutes for molecular dynamics in explicit solvent. It also clusters trajectories and ranks representative structures.
 
-## 1.1.0rc2
+## 1.1.0rc3
+
+**[User manual](Manual/Manual_v1.1.md)** · [PDF](Manual/Manual_v1.1.pdf) · [Word](Manual/Manual_v1.1.docx) · [Backend guide](docs/backends.md)
+
+PySCF and OpenMM are supported QM and MD backends. Select `--qm-backend pyscf` to run quantum calculations in Python, `--engine openmm` for dynamics, or both. Existing workflows default to ORCA and AMBER MD.
 
 This release candidate supports unattended AMBER and CHARMM36 parametrization, [independent QM regions](docs/regions.md), an optional [internal RESP engine](docs/resp.md), [OpenMM dynamics and validation](docs/openmm.md) and [ligand torsion fits](docs/torsions.md). The [release checks](docs/validation.md) distinguish tests with real molecular data from tests of external program interfaces.
 
 | Workflow | Output | Programs in addition to the Python package |
 | --- | --- | --- |
-| AMBER (default) | GAFF and MCPB.py parameters, dry and solvated topologies, equilibration and simulation inputs | ORCA, AmberTools, an MD engine and a charge engine |
-| CHARMM36 | Solute and solvated PSF/PDB pairs, RTF and PRM additions | ORCA, Antechamber, local CGenFF, CHARMM parameter files, Packmol and a charge engine |
-| Trajectory analysis | Cluster assignments, representatives and optional energy ranking | cpptraj, plus ORCA for energy calculations |
+| AMBER (default) | GAFF and MCPB.py parameters, dry and solvated topologies, equilibration and simulation inputs | PySCF or ORCA, AmberTools and an MD engine |
+| CHARMM36 | Solute and solvated PSF/PDB pairs, RTF and PRM additions | PySCF or ORCA, Antechamber, local CGenFF, CHARMM parameter files and Packmol |
+| Trajectory analysis | Cluster assignments, representatives and optional energy ranking | cpptraj, plus PySCF or ORCA for energies |
 
-Both force fields default to Multiwfn RESP. The experimental internal engine uses ORCA's `orca_vpot`. CHARMM also offers a probe-water charge fit via `--charge-method water-interaction`.
+ORCA defaults to Multiwfn RESP. Internal RESP uses `orca_vpot` with ORCA and fits the density directly with PySCF. CHARMM with ORCA also offers a probe-water charge fit via `--charge-method water-interaction`.
 
 ## Installation
 
@@ -31,6 +35,22 @@ pyconsolv --help
 
 The Python package pins NumPy below 2 for compatibility with older AmberTools environments. Keep AmberTools in a compatible environment when running other NumPy versions. Install the external programs separately. Make their executables available on `PATH`. The usual AMBER setup uses AmberTools 20 or newer, ORCA 5 or newer, Multiwfn 3.8 and AMBER MD. The interactive fragment viewer also needs Tk and a display.
 
+### Try PySCF and OpenMM
+
+From the checkout root, run these two independent examples without an external QM program or an AmberTools installation. The first optimizes water and computes a Hessian and RESP charges. The second validates a recorded cisplatin system and runs a short OpenMM simulation.
+
+```sh
+python -m pip install '.[pyscf,openmm]'
+mkdir water-qm
+cp docs/water.xyz water-qm/
+pyconsolv water-qm/water.xyz --qm-backend pyscf --qm-only --headless \
+  --method HF --basis '6-31g*' --cpu 1
+cp -R tests/TestReference cisplatin-check
+pyconsolv cisplatin-check --validate --openmm --config docs/openmm-smoke.json
+```
+
+Read `water-qm/orca_calculations/freq/pyscf.json`, `cisplatin-check/validation/report.json` and `cisplatin-check/openmm/report.json`. The historical QM folder name is shared by both backends. Building a new topology still requires the tools in the table above.
+
 ## Run a calculation
 
 Use one job directory per structure and set the molecular charge and multiplicity explicitly. PyConSolv prepares a reordered `input.xyz` in the input directory and keeps the original in `input.xyz.original`. Review the detected connectivity before production simulations.
@@ -39,7 +59,7 @@ Use one job directory per structure and set the molecular charge and multiplicit
 pyconsolv complex.xyz --charge 0 --multiplicity 1 --cpu 8 --memory 3000
 ```
 
-`--memory` or `-mem` sets ORCA `%maxcore` in **MB per core**. New jobs default to 2000. Eight cores at 3000 MB request about 24 GB before overhead. The default method is PBE0/def2-SVP with D4. Use `-d N` to omit the dispersion keyword, `--noopt` for a single point instead of full-structure optimization, and `--box` for solvent padding in ångströms.
+`--memory` or `-mem` sets ORCA `%maxcore` in **MB per core**. New jobs default to 2000. Eight cores at 3000 MB request about 24 GB before overhead. ORCA defaults to PBE0/def2-SVP with D4. PySCF defaults to gas-phase PBE0/def2-SVP without dispersion. For PySCF the product of cores and memory is a soft budget in MB. Use `-d N` to omit the dispersion keyword, `--noopt` for a single point instead of full-structure optimization, and `--box` for solvent padding in ångströms.
 
 AMBER prepares simulation files after equilibration. Use `--engine gromacs` to select the GROMACS route. AMBER restraints use `--restraint` or `--cartesianrst` and `--cartesianrststr`. Run each example below in its own directory.
 
@@ -107,19 +127,19 @@ export CHARMM_TOPPAR=/path/to/parameter-directory
 pyconsolv complex.xyz --forcefield charmm --solvent Water --headless
 ```
 
-The directory must contain `top_all36_cgenff.rtf`, `par_all36_cgenff.prm` and `toppar_water_ions.str`. Antechamber converts the organic ligand components for CGenFF. PyConSolv derives metal bonded terms from the ORCA Hessian. ParmEd assembles the topology and Packmol builds a TIP3P water box with 0.15 M NaCl and neutralizing ions.
+The directory must contain `top_all36_cgenff.rtf`, `par_all36_cgenff.prm` and `toppar_water_ions.str`. Antechamber converts the organic ligand components for CGenFF. PyConSolv derives metal bonded terms from the QM Hessian. ParmEd assembles the topology and Packmol builds a TIP3P water box with 0.15 M NaCl and neutralizing ions.
 
 Use `charmm_setup/system.{psf,pdb}` for the solute and `solvated.{psf,pdb}` for the box. Load the generated `system.rtf` and `system.prm` alongside the base force field. CHARMM stops at file preparation unless you select OpenMM. Review ligand bond orders, CGenFF penalties, metal nonbonded parameters and charge states. Metal torsions use zero-force placeholders. Linear bends use two transverse projections. The implementation rejects incompatible geometries sharing an atom-type tuple. See [validation and limitations](docs/validation.md).
 
 ### Validation, OpenMM and torsion scans
 
-Install the optional backend with `python -m pip install '.[openmm]'` from the repository root. For a finished job, `pyconsolv job-directory --validate` reports dry geometry deviations, coordination and harmonic frequencies. A matching full-system Hessian enables the QM frequency comparison. `pyconsolv job-directory --openmm` minimizes the solvated system by default. Set the step count and other [OpenMM options](docs/openmm.md) in a JSON file for dynamics. Add `-ff charmm` for CHARMM directories. For a new calculation, `--engine openmm` selects this route after topology generation.
+Install the OpenMM backend with `python -m pip install '.[openmm]'` from the repository root. For a finished job, `pyconsolv job-directory --validate` reports dry geometry deviations, coordination and harmonic frequencies. A matching full-system Hessian enables the QM frequency comparison. `pyconsolv job-directory --openmm` minimizes the solvated system by default. Set the step count and other [OpenMM options](docs/openmm.md) in a JSON file for dynamics. Add `-ff charmm` for CHARMM directories. For a new calculation, `--engine openmm` selects this route after topology generation.
 
 Use [`pyconsolv torsions`](docs/torsions.md) to prepare ligand scans, run or resume ORCA optimizations and fit periodic terms after subtracting the MM energy. The fit writes parameters for review and a CSV energy profile. Apply the replacement terms before rebuilding the topology.
 
 ### Restarts and analysis
 
-Rerun the same command in the same directory after correcting a failed job. Preserve the geometry, charge, spin, force field and fragment settings. The file `pyconsolv.restart` records progress using `setup`, `orca`, `antechamber`, `frcmod`, `multiwfn`, `mcpb`, `tleap`, `equilibration` or `DONE`. The `multiwfn` key also covers the internal fitter. A fragment job has its own checkpoint.
+Rerun the same command in the same directory after correcting a failed job. Preserve the geometry, charge, spin, force field and fragment settings. The file `pyconsolv.restart` records progress using `setup`, `orca`, `antechamber`, `frcmod`, `multiwfn`, `mcpb`, `tleap`, `equilibration` or `DONE`. The legacy `orca` and `multiwfn` keys also cover PySCF and internal RESP. A fragment job has its own checkpoint.
 
 Existing ORCA inputs are preserved on restart. To raise memory after a frequency failure, edit `%maxcore` in `orca_calculations/freq/orca_freq.inp` and rerun. A successful manual restart must leave the normal termination footer and matching wavefunction and Hessian. Multiwfn mode regenerates missing Molden input using `orca_2mkl`.
 
@@ -127,7 +147,11 @@ Existing ORCA inputs are preserved on restart. To raise memory after a frequency
 pyconsolv sim-01 --analyze --headless --mask 1,2,6,10,11 --cluster kmeans --nosp
 ```
 
-Omit `--nosp` to rank structures. An `analysis` object in the JSON file accepts `clusters`, `sieve`, `linkage`, `epsilon`, `minpoints`, `kdist` and `solvent` as applicable. For `--qmmm`, provide `method` and `atoms` in ORCA format, with optional `cpu`, `multiplicity`, `opt` and `iterations`.
+For OpenMM DCD input and restart instructions, see the [OpenMM guide](docs/openmm.md). Omit `--nosp` to rank structures. An `analysis` object in the JSON file accepts `clusters`, `sieve`, `linkage`, `epsilon`, `minpoints`, `kdist` and `solvent` as applicable. For `--qmmm`, provide `method` and `atoms` in ORCA format, with optional `cpu`, `multiplicity`, `opt` and `iterations`.
+
+## Maintaining the manual
+
+Edit [the Markdown source](Manual/Manual_v1.1.md), then run `python tools/build_manual.py` with Pandoc 3, python-docx and LibreOffice installed. Check the generated PDF and Word files before committing all three editions. The [1.0.6.3 manual](Manual/Manual_v1.0.6.3.pdf) remains available for earlier installations.
 
 ## Citation
 

@@ -1,5 +1,6 @@
-"""Optional OpenMM dynamics and validation for PyConSolv output directories."""
+"""OpenMM dynamics and validation for PyConSolv output directories."""
 from functools import wraps
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ def _openmm():
         import openmm
         from openmm import app, unit
     except ImportError as exc:
-        raise RuntimeError('OpenMM is optional. Install openmm>=8 to use this feature.') from exc
+        raise RuntimeError("Install the OpenMM backend with pip install 'pyconsolv[openmm]'.") from exc
     return openmm, app, unit
 
 
@@ -143,11 +144,42 @@ def _save_report(folder, report):
     return report
 
 
+def _topology_digest(structure):
+    """Include atom identity and order, which the OpenMM System omits."""
+    digest = sha256()
+    for atom in structure.atoms:
+        identity = (atom.residue.idx, atom.residue.name, atom.name, atom.type, atom.atomic_number)
+        digest.update((repr(identity) + '\n').encode())
+    digest.update(np.asarray(structure.coordinates, dtype='<f8').tobytes())
+    return digest.hexdigest()
+
+
+def _restore(sim, folder, settings):
+    """Only restore completed dynamics from the same model and integrator."""
+    _, _, unit = _openmm()
+    previous = json.loads((folder / 'report.json').read_text())
+    if not isinstance(previous, dict) or type(previous.get('end_step')) is not int or previous['end_step'] <= 0:
+        raise ValueError('resume_from requires a completed OpenMM dynamics segment with checkpoint metadata')
+    for key, expected in settings.items():
+        if key not in previous or previous[key] != expected:
+            raise ValueError(f'Incompatible OpenMM restart setting or input: {key}')
+    checkpoint = (folder / 'state.chk').read_bytes()
+    if not checkpoint or sha256(checkpoint).hexdigest() != previous.get('checkpoint_sha256'):
+        raise ValueError('OpenMM checkpoint is corrupt or does not match report.json')
+    sim.context.loadCheckpoint(checkpoint)
+    state = sim.context.getState(getEnergy=True)
+    time = state.getTime().value_in_unit(unit.picosecond)
+    if sim.currentStep != previous['end_step'] or time != previous.get('end_time_ps'):
+        raise ValueError('OpenMM checkpoint step or time differs from report.json')
+    return dict(resume_from=str(folder),
+                initial_kj_mol=state.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole))
+
+
 @_backend_errors
 def run_openmm(path, forcefield='amber', *, dry=False, steps=0, timestep_fs=1.0,
                temperature=300., report_interval=100, seed=2026, platform=None, params=None,
-               cutoff_nm=1.0, output=None, max_iterations=500):
-    """Minimize, then optionally run Langevin dynamics at fixed volume."""
+               cutoff_nm=1.0, output=None, max_iterations=500, resume_from=None):
+    """Minimize or restore an OpenMM checkpoint, then run additional NVT steps."""
     mm, app, unit = _openmm()
     _integer('steps', steps, 0)
     _integer('report_interval', report_interval)
@@ -158,20 +190,39 @@ def run_openmm(path, forcefield='amber', *, dry=False, steps=0, timestep_fs=1.0,
     _positive('temperature', temperature)
     _positive('timestep_fs', timestep_fs)
     _positive('cutoff_nm', cutoff_nm)
+    if resume_from is not None and (not steps or not isinstance(resume_from, (str, os.PathLike))
+                                    or not str(resume_from).strip()):
+        raise ValueError('OpenMM resume_from needs a previous output directory and positive steps')
     root, _ = _directories(path, forcefield)
     structure = load_structure(path, forcefield, dry, params)
     integrator = mm.LangevinMiddleIntegrator(temperature*unit.kelvin, 1/unit.picosecond,
                                             timestep_fs*unit.femtosecond)
     integrator.setRandomNumberSeed(seed)
     sim = _simulation(structure, platform, integrator, None if dry else cutoff_nm)
+    system_xml = mm.XmlSerializer.serialize(sim.system)
+    integrator_xml = mm.XmlSerializer.serialize(integrator)
+    settings = dict(
+        forcefield=forcefield, dry=dry, atoms=len(structure.atoms), timestep_fs=timestep_fs,
+        seed=seed, temperature_k=temperature, cutoff_nm=None if dry else cutoff_nm,
+        platform=sim.context.getPlatform().getName(), openmm_version=mm.version.full_version,
+        topology_sha256=_topology_digest(structure), system_sha256=sha256(system_xml.encode()).hexdigest(),
+        integrator_sha256=sha256(integrator_xml.encode()).hexdigest())
+    if resume_from is not None:
+        report = _restore(sim, Path(resume_from).resolve(), settings)
     folder = _target(root, output, 'openmm')
-    state, report = _minimize(sim, max_iterations, 10.0)
-    with (folder / 'minimized.pdb').open('w') as stream:
-        app.PDBFile.writeFile(sim.topology, state.getPositions(), stream)
-    (folder / 'system.xml').write_text(mm.XmlSerializer.serialize(sim.system))
-    (folder / 'integrator.xml').write_text(mm.XmlSerializer.serialize(integrator))
+    if resume_from is None:
+        state, report = _minimize(sim, max_iterations, 10.0)
+        with (folder / 'minimized.pdb').open('w') as stream:
+            app.PDBFile.writeFile(sim.topology, state.getPositions(), stream)
+        if steps:
+            sim.context.setVelocitiesToTemperature(temperature*unit.kelvin, seed)
+    report.update(settings)
+    report['job_directory'] = str(root)
+    report.update(start_step=sim.currentStep,
+                  start_time_ps=sim.context.getState().getTime().value_in_unit(unit.picosecond))
+    (folder / 'system.xml').write_text(system_xml)
+    (folder / 'integrator.xml').write_text(integrator_xml)
     if steps:
-        sim.context.setVelocitiesToTemperature(temperature*unit.kelvin, seed)
         interval = min(steps, report_interval)
         sim.reporters.append(app.DCDReporter(str(folder / 'trajectory.dcd'), interval))
         with (folder / 'log.csv').open('w') as log:
@@ -186,10 +237,11 @@ def run_openmm(path, forcefield='amber', *, dry=False, steps=0, timestep_fs=1.0,
     with (folder / 'final.pdb').open('w') as stream:
         app.PDBFile.writeFile(sim.topology, final.getPositions(), stream)
     sim.saveState(str(folder / 'state.xml'))
-    sim.saveCheckpoint(str(folder / 'state.chk'))
-    report.update(forcefield=forcefield, dry=dry, atoms=len(structure.atoms), steps=steps,
-                  timestep_fs=timestep_fs, seed=seed, temperature_k=temperature,
-                  cutoff_nm=None if dry else cutoff_nm, final_kj_mol=potential)
+    checkpoint = sim.context.createCheckpoint()
+    (folder / 'state.chk').write_bytes(checkpoint)
+    report.update(steps=steps, end_step=sim.currentStep,
+                  end_time_ps=final.getTime().value_in_unit(unit.picosecond),
+                  checkpoint_sha256=sha256(checkpoint).hexdigest(), final_kj_mol=potential)
     return _save_report(folder, report)
 
 

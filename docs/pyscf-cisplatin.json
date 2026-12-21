@@ -1,0 +1,8 @@
+{
+  "qm_backend": "pyscf",
+  "pyscf": {
+    "basis_overrides": {"Pt": "lanl2dz"},
+    "ecp": {"Pt": "lanl2dz"}
+  },
+  "fragment_charges": {"PT": 2, "B": 0, "C": 0, "D": -1, "E": -1}
+}

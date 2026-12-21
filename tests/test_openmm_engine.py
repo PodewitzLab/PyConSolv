@@ -5,10 +5,13 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import parmed as pmd
 
+from PyConSolv.pyconsolv import main
+from PyConSolv.interfaces.cpptraj import CPPtraj
 from PyConSolv.interfaces.charmm_builder import CharmmBuilder
 from PyConSolv.interfaces.openmm_engine import (
     _frequencies, _geometry, load_structure, run_openmm, validate_parameters,
@@ -71,6 +74,64 @@ class TestOpenMM(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             run_openmm(REFERENCE, dry=True, platform='Reference', output=self.directory)
 
+    def test_cisplatin_checkpoint_matches_continuous_reference_run(self):
+        import openmm as mm
+        from openmm import unit
+
+        first, second, whole = (self.directory / name for name in ('first', 'second', 'whole'))
+        options = dict(dry=True, platform='Reference', temperature=290., timestep_fs=0.5, seed=51)
+        original = run_openmm(REFERENCE, **options, steps=3, output=first)
+        resumed = run_openmm(REFERENCE, **options, steps=5, output=second,
+                             resume_from=first, report_interval=2)
+        run_openmm(REFERENCE, **options, steps=8, output=whole)
+        self.assertEqual(original, json.loads((first / 'report.json').read_text()))
+        self.assertEqual(resumed['start_step'], 3)
+        self.assertEqual(resumed['end_step'], 8)
+        self.assertAlmostEqual(resumed['start_time_ps'], 0.0015)
+        self.assertAlmostEqual(resumed['end_time_ps'], 0.004)
+        self.assertAlmostEqual(resumed['initial_kj_mol'], original['final_kj_mol'])
+        self.assertFalse((second / 'minimized.pdb').exists())
+        self.assertNotIn('minimized_kj_mol', resumed)
+        lines = (second / 'log.csv').read_text().splitlines()
+        self.assertEqual([line.split(',')[0] for line in lines[1:]], ['4', '6', '8'])
+        # Compare the full precision state, including velocities and stochastic dynamics.
+        a, b = [mm.XmlSerializer.deserialize((d / 'state.xml').read_text()) for d in (second, whole)]
+        for getter, units in [('getPositions', unit.nanometer),
+                              ('getVelocities', unit.nanometer / unit.picosecond)]:
+            left, right = [getattr(state, getter)(asNumpy=True).value_in_unit(units) for state in (a, b)]
+            np.testing.assert_allclose(left, right, rtol=0, atol=1e-10)
+
+    def test_checkpoint_rejects_mismatches_before_writing(self):
+        first, second = self.directory / 'first', self.directory / 'second'
+        options = dict(platform='Reference', dry=True, steps=2)
+        run_openmm(REFERENCE, **options, output=first)
+        options.update(output=second, resume_from=first)
+        for change in (dict(temperature=275), dict(seed=5), dict(timestep_fs=2), dict(steps=0)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                run_openmm(REFERENCE, **{**options, **change})
+        setup = self.directory / 'MCPB_setup'
+        setup.mkdir()
+        shutil.copyfile(Path(REFERENCE) / 'MCPB_setup/LIG_dry.inpcrd', setup / 'LIG_dry.inpcrd')
+        source = (Path(REFERENCE) / 'MCPB_setup/LIG_dry.prmtop').read_text()
+        # Identical particle count with different labels or charges is insufficient.
+        for key, changed in [('topology', source.replace('PT  N1', 'PX  N1')),
+                             ('system', source.replace('9.05848755E-01', '8.05848755E-01'))]:
+            (setup / 'LIG_dry.prmtop').write_text(changed)
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                run_openmm(setup, **options)
+        (first / 'state.chk').write_bytes(b'damaged file')
+        with self.assertRaisesRegex(ValueError, 'checkpoint is corrupt'):
+            run_openmm(REFERENCE, **options)
+        self.assertFalse(second.exists())
+
+    def test_minimization_only_cannot_resume(self):
+        first, second = self.directory / 'first', self.directory / 'second'
+        options = dict(dry=True, platform='Reference')
+        run_openmm(REFERENCE, **options, output=first)
+        with self.assertRaisesRegex(ValueError, 'completed OpenMM dynamics'):
+            run_openmm(REFERENCE, **options, steps=3, output=second, resume_from=first)
+        self.assertFalse(second.exists())
+
     def test_cisplatin_against_orca(self):
         result = validate_parameters(REFERENCE, output=self.directory)
         self.assertEqual(json.loads((self.directory / 'report.json').read_text()), result)
@@ -127,6 +188,20 @@ class TestOpenMM(unittest.TestCase):
         self.assertIsNone(checks['frequencies'])
         self.assertTrue(checks['converged'])
 
+    def test_resume_from_config_relative_directory(self):
+        from PyConSolv.pyconsolv import main
+        config = self.directory / 'job.json'
+        options = dict(output='part-one', dry=True, platform='Reference', steps=4)
+        config.write_text(json.dumps({'openmm': options}))
+        main([REFERENCE, '--engine', 'openmm', '--config', str(config)])
+        options.update(output='part-two', resume_from='part-one', steps=7)
+        config.write_text(json.dumps({'openmm': options}))
+        main([REFERENCE, '--engine', 'openmm', '--config', str(config)])
+        report = json.loads((self.directory / 'part-two/report.json').read_text())
+        self.assertEqual(report['start_step'], 4)
+        self.assertEqual(report['end_step'], 11)
+        self.assertEqual(report['resume_from'], str(self.directory / 'part-one'))
+
     def test_invalid_settings_and_reference(self):
         for options in [dict(steps=-1), dict(temperature=float('nan')), dict(timestep_fs=0),
                         dict(dry='false'), dict(seed=True), dict(report_interval=0),
@@ -146,6 +221,28 @@ class TestOpenMM(unittest.TestCase):
         source.write_text('$hessian\n9\n')
         with self.assertRaisesRegex(ValueError, 'entire dry topology'):
             validate_parameters(REFERENCE, hessian=source, output=self.directory / 'bad')
+
+    def test_dry_trajectory_analysis_and_truncation(self):
+        result = run_openmm(REFERENCE, output=self.directory / 'dry', dry=True, steps=4,
+                            report_interval=1, platform='Reference')
+        folder = Path(result['output'])
+        trajectory = folder / 'trajectory.dcd'
+        args = [str(trajectory), '--analyze', '--engine', 'openmm', '--headless',
+                '--mask', '1,2,6,10-11', '--cluster', 'kmeans', '--nosp']
+        with patch.object(CPPtraj, 'run') as cpp:
+            main(args)
+            self.assertEqual(cpp.call_count, 2)
+            commands = (folder / 'analysis/align_dry.in').read_text()
+            self.assertIn('parm LIG_dry.prmtop', commands)
+            self.assertNotIn('strip', commands)
+            self.assertIn('align @1,2,6,10-11 first', commands)
+            self.assertIn('trajin ../trajectory.dcd', commands)
+            with self.assertRaises(SystemExit):
+                main(args + ['--forcefield', 'charmm'])
+            trajectory.write_bytes(trajectory.read_bytes()[:-1])
+            with self.assertRaises(SystemExit):
+                main(args)
+            self.assertEqual(cpp.call_count, 2)
 
     def test_charmm_water(self):
         # Build, serialize and reload a water PSF with the test CHARMM parameter tables.
@@ -173,6 +270,21 @@ class TestOpenMM(unittest.TestCase):
         wet = run_openmm(folder, 'charmm', params=params, platform='Reference', steps=1)
         self.assertEqual(wet['atoms'], 3)
         self.assertTrue(np.isfinite(wet['final_kj_mol']))
+        continued = run_openmm(folder, 'charmm', params=params, platform='Reference', steps=2,
+                               resume_from=wet['output'], output=self.directory / 'continued')
+        self.assertAlmostEqual(continued['initial_kj_mol'], wet['final_kj_mol'])
+        self.assertEqual(continued['end_step'], 3)
+        self.assertTrue(np.isfinite(continued['final_kj_mol']))
+        config = self.directory / 'water.json'
+        config.write_text(json.dumps({'openmm': {'params': params}}))
+        with patch.object(CPPtraj, 'run') as cpp:
+            main([str(self.directory / 'continued/trajectory.dcd'), '--analyze', '--engine', 'openmm',
+                  '--forcefield', 'charmm', '--config', str(config), '--mask', '1-3',
+                  '--cluster', 'hierarchical', '--nosp'])
+            self.assertEqual(cpp.call_count, 2)
+            work = self.directory / 'continued/analysis'
+            self.assertIn('autoimage', (work / 'align_dry.in').read_text())
+            self.assertIn('parm system.psf', (work / 'cluster_hierarchical.in').read_text())
         pdb = folder / 'solvated.pdb'
         pdb.write_text(pdb.read_text().replace('OH2', 'OX2'))
         with self.assertRaisesRegex(ValueError, 'atom names'):

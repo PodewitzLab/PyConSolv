@@ -25,14 +25,14 @@ end
 
 
 class Task:
-    def __init__(self, inputfilepath: str, resp_engine='multiwfn', headless=None):
+    def __init__(self, inputfilepath: str, resp_engine=None, headless=None, qm_backend='orca'):
         self.inputfilepath = str(Path(inputfilepath).resolve())
         self.resp_engine = resp_engine
         self.headless = headless
-        self.conf = PyConSolv(self.inputfilepath, resp_engine=resp_engine, headless=headless)
+        self.conf = PyConSolv(self.inputfilepath, resp_engine=resp_engine, headless=headless, qm_backend=qm_backend)
 
     def parametrize(self, charge: int = 0, method: str = 'PBE0', basis: str = 'def2-SVP',
-                    dsp: str = 'D4', cpu: int = 12, solvent: str = 'Water',
+                    dsp: str = None, cpu: int = 12, solvent: str = 'Water',
                     multiplicity: int = 1, engine: str = 'amber', opt: bool = True,
                     box: int = 20, rst: bool = False, memory: int = 2000,
                     cart: str = None, cartstr: int = 100):
@@ -56,7 +56,7 @@ class Task:
 
     @restore_directory
     def fragment(self, charge: int = 0, method: str = 'PBE0', basis: str = 'def2-SVP',
-                 dsp: str = 'D4', cpu: int = 12, solvent: str = 'Water',
+                 dsp: str = None, cpu: int = 12, solvent: str = 'Water',
                  multiplicity: int = 1, engine: str = 'amber', opt: bool = True,
                  box: int = 20, rst: bool = False, memory: int = 2000,
                  radius: float = 4.0, cart: str = None, cartstr: int = 100,
@@ -98,7 +98,10 @@ class Task:
         if options is not None:
             options = {**options, **options.get('substructure', {})}
             options.pop('save_solvent', None)
-        model = PyConSolv(str(target), resp_engine=self.resp_engine, headless=options)
+        model = PyConSolv(str(target), resp_engine=self.resp_engine, headless=options,
+                          qm_backend=self.conf.qm_backend)
+        model.qm_fit_charges = False
+        model.qm_hydrogens_only = True
         model.checkRestart()
         relax_h = bool(frag.hydrogenate_list) or any(frag.xyz.atoms[i] == 'H' for i in frag.keep)
         qm = dict(method=method, basis=basis, dsp=dsp, cpu=cpu, memory=memory)
@@ -106,7 +109,7 @@ class Task:
                            cpcm=solvent, opt=relax_h, prepare_ions=False,
                            customOrcaInput=_HYDROGEN_OPT if relax_h else None, **qm):
             return 0
-        if model.restart < 2 and not model.orca(opt=relax_h, freq=True):
+        if not model.run_qm(opt=relax_h, freq=True):
             return 0
 
         # The fragment and full geometries are reordered independently before
@@ -118,7 +121,7 @@ class Task:
             optimized = folder / 'orca_calculations/opt/orca_opt.xyz'
             for path in (hess, optimized):
                 if not path.is_file():
-                    raise FileNotFoundError(f'Missing fragment ORCA output: {path}')
+                    raise FileNotFoundError(f'Missing fragment QM output: {path}')
             return self.conf.runCharmmFromFragment(
                 fragment_hess_file=str(hess), fragment_xyz_file=str(optimized),
                 full_indices=full_indices, charge=charge, solvent=solvent,
@@ -141,7 +144,7 @@ class Task:
         if rst:
             self.conf.checkRT()
 
-        if self.conf.restart < 2 and not self.conf.orca(opt=opt, freq=False):
+        if not self.conf.run_qm(opt=opt, freq=False):
             return 0
         if self.conf.restart < 3 and not self.conf.antechamber():
             return 0

@@ -61,7 +61,9 @@ class TestTorsions(unittest.TestCase):
     def test_bad_settings(self):
         for kwargs in (dict(dihedrals=[[1, 2, 3, 4], [4, 3, 2, 1]]),
                        dict(dihedrals=[[1, 3, 2, 4]]), dict(dihedrals=[[0, 1, 2, 3]]),
-                       dict(charge=1), dict(step=17), dict(memory=0), dict(cpu=0)):
+                       dict(charge=1), dict(step=17), dict(memory=0), dict(cpu=0),
+                       dict(qm_backend='unknown'), dict(basis='sto-3g'),
+                       dict(qm_backend='pyscf', basis='')):
             with self.subTest(**kwargs), self.assertRaises(ValueError):
                 t.prepare(self.ligand, self.scan, **kwargs)
         self.assertFalse(self.scan.exists())
@@ -72,6 +74,9 @@ class TestTorsions(unittest.TestCase):
         ligand = self.ligand.with_suffix('.xyz')
         Chem.MolToXYZFile(self.butane, str(ligand))
         spec = t.prepare(ligand, self.scan, step=45)
+        # Older scan directories have no backend key.
+        del spec['qm_backend']
+        (self.scan / 'scan.json').write_text(json.dumps(spec))
         script = self.job / 'orca'
         script.write_text("#!/bin/sh\ncp input.xyz scan.xyz\necho '" + _log(-157.3) + "'\n")
         script.chmod(0o755)
@@ -95,6 +100,58 @@ class TestTorsions(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'ORCA failed'):
                 t.run(self.scan)
             self.assertFalse(xyz.exists())
+
+    def test_prepare_pyscf(self):
+        spec = t.prepare(self.ligand, self.scan, step=45, qm_backend='pyscf')
+        self.assertEqual((spec['method'], spec['basis']), ('PBE0', 'def2-SVP'))
+        self.assertEqual(len(list(self.scan.rglob('input.xyz'))), 8)
+        self.assertFalse(list(self.scan.rglob('scan.inp')))
+
+    @unittest.skipUnless(find_spec('pyscf'), 'Install PySCF for relaxed torsion scans')
+    def test_pyscf_relaxed_peroxide_and_restart(self):
+        from PyConSolv.interfaces import pyscf_engine
+
+        source = self.job / 'peroxide.xyz'
+        source.write_text('4\nHydrogen peroxide\n'
+                          'O 0 0 0\nO 1.47 0 0\nH -0.084 0.957 0\nH 1.554 0 0.957\n')
+        with patch.object(t, 'orca_executable', side_effect=AssertionError('unexpected ORCA lookup')):
+            t.main(['prepare', str(source), str(self.scan), '--qm-backend', 'pyscf', '--step', '45',
+                    '--method', 'HF', '--basis', 'sto-3g', '--dihedral', '3', '1', '2', '4'])
+            t.main(['run', str(self.scan)])
+        spec = json.loads((self.scan / 'scan.json').read_text())
+        xyz, qm, scans = t._scan_data(self.scan, spec)
+        self.assertEqual(xyz.shape, (8, 4, 3))
+        # Compare with this specific relaxed HF/STO-3G grid. The corresponding
+        # rigid scan below has a larger (12.26 kcal/mol) range.
+        self.assertAlmostEqual(np.ptp(qm), 9.125, delta=0.01)
+        self.assertEqual(np.argmax(qm), 4)
+        np.testing.assert_allclose(qm[1:4], qm[:4:-1], atol=0.01, rtol=0)
+        self.assertAlmostEqual(np.linalg.norm(xyz[0, 0] - xyz[0, 1]), 1.402, delta=0.001)
+        _, error = t.fit_periodic(xyz, qm, np.zeros(8), scans,
+                                  {('HO', 'O', 'O', 'HO'): {(2, 0, 1, 3)}}, 3)
+        self.assertLess(np.sqrt(np.mean(error**2)), 0.04)
+        if find_spec('openmm'):
+            _test_topology(self.job, t._ligand(source, 0))
+            t.main(['fit', str(self.scan), str(self.job)])
+            self.assertTrue((self.scan / 'amber_fit/torsions.frcmod').is_file())
+        folder = self.scan / 'scan_001/point_000'
+        self.assertFalse((folder / 'scan.out').exists())
+        with patch.object(pyscf_engine, 'calculate', wraps=pyscf_engine.calculate) as optimize:
+            t.run(self.scan)
+            optimize.assert_not_called()
+            (folder / 'scan.xyz').write_bytes((folder / 'input.xyz').read_bytes())
+            with self.assertRaisesRegex(ValueError, 'Stale'):
+                t._scan_data(self.scan, spec)
+            t.run(self.scan)
+            optimize.assert_called_once()
+            np.testing.assert_allclose(t._scan_data(self.scan, spec)[1], qm, rtol=0, atol=1e-5)
+        with self.assertRaisesRegex(ValueError, 'Stale'):
+            t._scan_data(self.scan, dict(spec, basis='6-31G*'))
+        (folder / 'pyscf.json').write_text('{')
+        with patch.object(pyscf_engine, 'calculate', side_effect=RuntimeError('nonconvergence')):
+            with self.assertRaisesRegex(RuntimeError, 'nonconvergence'):
+                t.run(self.scan)
+        self.assertFalse((folder / 'pyscf.json').exists())
 
     def test_shared_terms_and_scan_offsets(self):
         ligand = self.job / 'pentane.mol'
@@ -125,7 +182,7 @@ class TestTorsions(unittest.TestCase):
         import openmm as mm
         from openmm import unit
 
-        _butane_topology(self.job, self.butane)
+        _test_topology(self.job, self.butane)
         spec = t.prepare(self.ligand, self.scan, step=45)
         folders = [f for _, _, _, f in t._points(self.scan, spec)]
         xyz = np.array([t._coordinates(f / 'input.xyz', spec['elements']) for f in folders])
@@ -190,8 +247,8 @@ class TestTorsions(unittest.TestCase):
         self.assertLess(np.sqrt(np.mean(error**2)), 0.12)
 
 
-def _butane_topology(job, ligand):
-    """Small test-only force field on real n-butane with explicit hydrogens."""
+def _test_topology(job, ligand):
+    """Test-only force field on n-butane or peroxide with explicit hydrogens."""
     psf = pmd.charmm.CharmmPsfFile()
     for a in ligand.GetAtoms():
         atom = pmd.Atom(name=f'{a.GetSymbol()}{a.GetIdx()+1}', type=a.GetSymbol()+'T',
@@ -214,23 +271,28 @@ def _butane_topology(job, ligand):
     psf.save(str(folder / 'system.pdb'))
     rtf = folder / 'system.rtf'
     prm = folder / 'system.prm'
-    rtf.write_text('* Test\n*\n36 1\nMASS -1 CT 12.011\nMASS -1 HT 1.008\nEND\n')
+    rtf.write_text('* Test\n*\n36 1\nMASS -1 CT 12.011\nMASS -1 HT 1.008\nMASS -1 OT 15.999\nEND\n')
     prm.write_text("""* Test
 *
 BONDS
 CT CT 300 1.52
 CT HT 350 1.09
+OT OT 300 1.4
+OT HT 350 1.0
 ANGLES
 CT CT CT 55 110
 HT CT CT 35 109
 HT CT HT 35 109
+HT OT OT 35 100
 DIHEDRALS
 CT CT CT CT 0.60 3 0.0
 HT CT CT CT 0.1 3 180
 HT CT CT HT 0.2 3 180
+HT OT OT HT 0.2 3 180
 NONBONDED
 CT 0 -0.07 1.8
 HT 0 -0.02 1.0
+OT 0 -0.08 1.5
 END
 """)
     psf.load_parameters(pmd.charmm.CharmmParameterSet(str(rtf), str(prm)))

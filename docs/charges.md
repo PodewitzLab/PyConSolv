@@ -62,7 +62,7 @@ a link hydrogen. The original MM charges are unchanged in the assembled
 structure. Enlarge the model if a nonzero boundary charge has no eligible
 neighbor or if a remaining point charge is closer than 1 Å to a model atom.
 
-Inspect `environment.pc` in the ORCA calculation directory. The first
+Inspect `environment.pc` in each regional QM calculation directory. ORCA reads the point charges from the input deck and PySCF reads the same data directly. The first
 line gives the count and each remaining line gives `charge x y z` in *e*
 and ångströms. A model covering the entire input has no external field.
 

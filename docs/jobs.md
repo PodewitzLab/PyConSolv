@@ -10,6 +10,8 @@ pyconsolv diplatinum.xyz --independent --config job.json \
 
 By default one region runs at a time on the local host. The example runs up to two concurrent processes, each with four ORCA cores and a `%maxcore` setting of 3000 MB per core. Allow for eight cores, 24,000 MB of ORCA working memory and additional process overhead on the host. Results are collected in region order even when the jobs finish out of order. `--workers` limits the number of active region jobs, including queued jobs on Slurm.
 
+For PySCF add `--qm-backend pyscf`. The CPU count sets the number of threads per worker and the product of CPU count and memory sets the soft memory budget. Jobs include the PySCF version in the cache key. See the [backend options](backends.md) for model selection.
+
 ## Slurm
 
 Merge the following fields into the top level of `job.json`, keeping the existing chemistry settings and region definitions. Replace the example partition and account with those of your cluster.
@@ -34,7 +36,7 @@ pyconsolv diplatinum.xyz --independent --config job.json --cpu 4 --memory 3000
 
 `--workers`, `--scheduler` and `--cache` override the respective JSON fields. A relative cache path in JSON is resolved from the job file. A command-line path is resolved from the current directory.
 
-- Each new region gets a separate `sbatch` submission on one node. The example requests `--ntasks=4 --cpus-per-task=1 --mem-per-cpu=3000M`. Check that site memory limits allow for ORCA overhead.
+- Each new region gets a separate `sbatch` submission on one node. The ORCA example requests `--ntasks=4 --cpus-per-task=1 --mem-per-cpu=3000M`. PySCF uses `--ntasks=1 --cpus-per-task=4` with the same per-CPU allocation. Check that site memory limits allow for ORCA overhead.
 - `time` sets the wall-clock limit for **each** region. The example allows 36 hours. Omit it for the cluster default. The other optional Slurm strings are `partition`, `account`, `qos` and `constraint`. Use a positive `poll_seconds` to change the default 30-second polling interval.
 - The controlling PyConSolv process waits for results. Only the regional commands are submitted to Slurm. Run the controller on a host where the remaining workflow is permitted. Make the same working directories, environment, executables and cache available on compute nodes. The filesystem must support file locking and atomic renames.
 - Look for the printed Slurm job IDs and each region's `regional.log`. PyConSolv uses `squeue` for monitoring and checks `sacct` when available to identify timeouts, cancellations and other terminal failures.

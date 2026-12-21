@@ -7,7 +7,7 @@ from ..utils.colorgen import Color
 
 class Setup:
     def __init__(self, path: str, charge: int = 0, multi: int = 1, opt: bool = True, memory: int = 2000,
-                 overwrite: bool = None, resp_engine: str = 'multiwfn'):
+                 overwrite: bool = None, resp_engine: str = 'multiwfn', qm_backend='orca'):
         """
         Class for setting up all the necessary input files and folders for the generation of the parameters
 
@@ -52,6 +52,7 @@ class Setup:
         self.memory = memory
         self.overwrite = overwrite
         self.resp_engine = resp_engine
+        self.qm_backend = qm_backend
         self.output_dirs = [Path(folder) for folder in (
             self.calculation_folder, self.equilibration_folder, self.simulation_folder, self.MCPB_folder)]
         # ORCA input file template
@@ -99,6 +100,9 @@ end
                 shutil.rmtree(directory)
 
     def createFiles(self):
+        shutil.copyfile(Path(self.path, self.inputFile), Path(self.optimization_folder, 'input.xyz'))
+        if self.qm_backend == 'pyscf':
+            return
         # A custom optimization template (e.g. H-only optimization of a capped
         # fragment) must not override the separate FREQ or simulation SP inputs.
         inputs = (
@@ -112,7 +116,6 @@ end
             if self.resp_engine == 'internal':
                 content = '! KeepDens\n' + content
             Path(directory, name).write_text(content)
-        shutil.copyfile(Path(self.path, self.inputFile), Path(self.optimization_folder, 'input.xyz'))
 
     def Method(self, method: str = 'PBE0', basis: str = 'def2-SVP', DSP: str = 'D4', CPCM: str = 'Water',
                CPU: int = 12, epsilon: str = None, refrac: str = None):
@@ -166,6 +169,10 @@ END\n'''.format(epsilon, refrac)
         self.createFiles()
         self.check = 1
         method, basis, dispersion = self.method_settings
+        if self.qm_backend == 'pyscf':
+            print(f'PySCF setup in {self.path}, {method}/{basis}, {self.cores} threads, '
+                  f'{self.memory} MB per thread')
+            return 1
         print(f'Initial setup complete in {self.path}\n'
               f'Method: {method}\nBasis: {basis}\nDispersion: {dispersion}\n'
               f'Solvent: {self.solvent}\nCPU Cores: {self.cores}\nMemory/Core: {self.memory} MB')

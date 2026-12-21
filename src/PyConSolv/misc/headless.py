@@ -19,13 +19,14 @@ def load_config(filename):
                    "load_solvent", "restraints", "overwrite", "analysis"}
         if not nested:
             allowed.update({"substructure", "regions", "workers", "scheduler", "slurm", "cache",
-                            "mm_charges", "embedding", "regional_resp", "openmm", "validation"})
+                            "mm_charges", "embedding", "regional_resp", "openmm", "validation",
+                            "qm_backend", "pyscf"})
         if not isinstance(options, dict):
             raise ValueError("Headless job settings must be a JSON object")
         unknown = set(options) - allowed
         if unknown:
             raise ValueError(f"Unknown job settings: {sorted(unknown)}")
-        for key in ("fragment_charges", "analysis", "openmm", "validation", "slurm"):
+        for key in ("fragment_charges", "analysis", "openmm", "validation", "slurm", "pyscf"):
             if key in options and not isinstance(options[key], dict):
                 raise ValueError(f"{key} must be a JSON object")
         for key in ("overwrite", "embedding", "regional_resp"):
@@ -37,7 +38,7 @@ def load_config(filename):
             options.pop("cache", None)
         for section in ("openmm", "validation"):
             settings = options.get(section, {})
-            for key in ("output", "xyz", "hessian"):
+            for key in ("output", "xyz", "hessian", "resume_from"):
                 if key in settings:
                     settings[key] = resolve(settings[key], key)
             if "params" in settings:

@@ -23,6 +23,10 @@ All atom IDs in the editor and JSON start at **1** on the first coordinate row o
 
 The second calculation includes the complete bridge. Putting both Pt IDs in one group at 4 Å instead gives **one job with two disconnected capped fragments**. If the bridge participates in electronic coupling, include the relevant bridge atoms explicitly or enlarge the radius.
 
+![The two platinum sites and their cuts at a radius of 4 Å](diplatinum-regions.png)
+
+The diagram omits hydrogens for clarity. See [supported QM engines](backends.md) for ORCA and PySCF options.
+
 ## Edit in 3D
 
 On a machine with an interactive Matplotlib backend and a display, run the editor. To adjust an existing job, add `--config existing.json`. The output retains the other settings in that file.

@@ -1,5 +1,8 @@
+import json
+import math
 import os
 import shutil
+import struct
 import subprocess
 import re
 from pathlib import Path
@@ -10,6 +13,27 @@ from .solvent import Solvent
 from ..interfaces.calculate import Calculation, orca_executable, terminated_normally
 from ..interfaces.cpptraj import CPPtraj
 from ..utils.colorgen import Color
+
+
+def _check_openmm_dcd(path, atoms, dry):
+    """Check OpenMM's little-endian, all-atom DCD records before invoking CPPTRAJ."""
+    with path.open('rb') as stream:
+        header = stream.read(96)
+        if len(header) != 96 or header[:8] != struct.pack('<i4s', 84, b'CORD'):
+            raise ValueError(f'Invalid OpenMM DCD header in {path}')
+        frames = struct.unpack_from('<i', header, 8)[0]
+        box = struct.unpack_from('<i', header, 48)[0]
+        title_bytes = struct.unpack_from('<i', header, 92)[0]
+        if frames <= 0 or title_bytes < 4 or box != int(not dry):
+            raise ValueError('DCD frame count or periodicity disagrees with OpenMM report')
+        stream.seek(title_bytes, 1)
+        if stream.read(16) != struct.pack('<4i', title_bytes, 4, atoms, 4):
+            raise ValueError('DCD atom count disagrees with the simulation topology')
+        # Three float32 coordinate arrays and, for periodic boxes, six
+        # float64 cell values. Each record has two int32 length markers.
+        frame_bytes = 3 * (4 * atoms + 8) + box * 56
+        if path.stat().st_size != stream.tell() + frames * frame_bytes:
+            raise ValueError(f'Incomplete or unsupported OpenMM DCD file: {path}')
 
 
 class Analysis:
@@ -40,6 +64,10 @@ class Analysis:
         if memory is not None and memory <= 0:
             raise ValueError('ORCA memory must be positive')
         self.memory = memory
+        self.pyscf_settings = None
+        self._rank_elements = None
+        self.forcefield = 'amber'
+        self.openmm_params = None
         self.options = options
         if options is not None:
             allowed = {'clusters', 'sieve', 'linkage', 'epsilon', 'minpoints', 'kdist', 'solvent',
@@ -137,8 +165,7 @@ quit'''
 
     def Calculation(self, name: str, opt: bool = False):
         """
-        Create folder and run single point calculation using orca. Folders are automatically created using the pdb file
-        basename
+        Calculate the representative energy in a directory named for its PDB.
 
         Parameters:
             :param string name: name of the pdb file for which a calculation shall be performed
@@ -147,6 +174,25 @@ quit'''
         dirname = name.replace('.pdb', '')
         folder = Path(dirname)
         folder.mkdir()
+        atoms = self.convertToXYZ(dirname)
+        shutil.copyfile(dirname + '.xyz', folder / 'input.xyz')
+        if self.pyscf_settings is not None:
+            from ..interfaces.pyscf_engine import calculate
+
+            elements = [row[0] for row in atoms]
+            if self._rank_elements is not None and elements != self._rank_elements:
+                raise ValueError(f'Atom order or composition differs between cluster representatives: {name}')
+            self._rank_elements = elements
+            result = calculate(elements, [row[1:] for row in atoms],
+                               log=str(folder / 'pyscf.log'), **self.pyscf_settings)
+            energy = float(result['energy'])
+            if not math.isfinite(energy):
+                raise RuntimeError(f'Nonfinite PySCF energy for {name}')
+            metadata = dict(energy_hartree=energy, settings=self.pyscf_settings)
+            (folder / 'pyscf.json').write_text(json.dumps(metadata, indent=2, allow_nan=False) + '\n')
+            self.rank.append([dirname, energy])
+            return
+
         template = Path(self.orcafile).read_text()
         if self.memory is not None:
             directive = f'%maxcore {self.memory}'
@@ -154,8 +200,6 @@ quit'''
             if not count:
                 template = directive + '\n' + template
         (folder / 'orca_sp.inp').write_text(template)
-        self.convertToXYZ(dirname)
-        shutil.copyfile(dirname + '.xyz', folder / 'input.xyz')
         if self.qmmm:
             shutil.copyfile('LIG_solv.ORCAFF.prms', folder / 'LIG_solv.ORCAFF.prms')
         output = folder / 'orca_sp.out'
@@ -203,11 +247,13 @@ quit'''
                     label = line[12:16].strip().lstrip('0123456789')
                     symbol = label[:2] if label[1:2].isalpha() else label[:1]
                 x, y, z = (float(line[i:i+8]) for i in (30, 38, 46))
-                data.append(f'{symbol.capitalize()} {x} {y} {z}\n')
+                data.append((symbol.capitalize(), x, y, z))
         if not data:
             raise ValueError(f'No atoms found in {basename}.pdb')
         Path(basename + '.xyz').write_text(
-            f'{len(data)}\n{basename} converted from pdb\n' + ''.join(data))
+            f'{len(data)}\n{basename} converted from pdb\n' +
+            ''.join(f'{symbol} {x} {y} {z}\n' for symbol, x, y, z in data))
+        return data
 
     def getEnergy(self, output='orca_sp.out'):
         """
@@ -234,7 +280,7 @@ quit'''
             :param string clustering: type of clustering to be performed, for options see ..misc.clustering.py
         Class variables:
         """
-        cluster = Cluster(clustering, engine, options=self.options)
+        cluster = Cluster(clustering, engine, options=self.options, forcefield=self.forcefield)
         runtypes = cluster.runtypes
         if clustering in runtypes:
             print('clustering using {}\n'.format(clustering))
@@ -275,6 +321,74 @@ quit'''
         self.writeFile('align.in', self.alignfile, ['LIG_solv' + top, self.simname + suffix, self.alignMask, suffix])
         self.writeFile('align_dry.in', self.aligndryFile, ['LIG_dry' + top, 'dry' + suffix, self.alignMask, suffix])
         self.writeFile('dry_sim.in', self.dryfile, ['LIG_solv' + top, self.simname + suffix, self.solvent, suffix])
+
+    def _prepare_openmm(self, nosp):
+        """Validate one completed segment and prepare the dry trajectory for clustering."""
+        from ..interfaces.openmm_engine import _topology_digest, load_structure
+
+        trajectory = Path(self.path)
+        if trajectory.name != 'trajectory.dcd' or not trajectory.is_file():
+            raise ValueError('Supply the trajectory.dcd from a completed OpenMM dynamics segment')
+        segment = trajectory.parent
+        report = json.loads((segment / 'report.json').read_text())
+        if (not isinstance(report, dict) or type(report.get('dry')) is not bool
+                or type(report.get('steps')) is not int or report['steps'] <= 0):
+            raise ValueError('Expected a completed OpenMM dynamics report')
+        if self.forcefield != report.get('forcefield'):
+            raise ValueError('Choose the --forcefield matching the OpenMM report')
+        dry = report['dry']
+        amber = self.forcefield == 'amber'
+        setup = 'MCPB_setup' if amber else 'charmm_setup'
+        job = segment.parent
+        if not (job / setup).is_dir() and report.get('job_directory'):
+            job = Path(report['job_directory'])
+        if not (job / setup).is_dir():
+            raise FileNotFoundError(f'Missing OpenMM topology directory {job / setup}')
+        structure = load_structure(job, self.forcefield, dry=dry, params=self.openmm_params)
+        if (len(structure.atoms) != report.get('atoms')
+                or _topology_digest(structure) != report.get('topology_sha256')):
+            raise ValueError('Simulation topology or coordinates disagree with the OpenMM report')
+        _check_openmm_dcd(trajectory, len(structure.atoms), dry)
+        solute = structure if dry else load_structure(job, self.forcefield, dry=True, params=self.openmm_params)
+        n = len(solute.atoms)
+
+        def identity(atom):
+            return atom.name, atom.type, atom.atomic_number, atom.residue.name, atom.residue.idx
+
+        if not n or [identity(a) for a in structure.atoms[:n]] != [identity(a) for a in solute.atoms]:
+            raise ValueError('Dry solute must match the initial atoms of the OpenMM system in order')
+        for field in self.alignMask.split(','):
+            if not re.fullmatch(r'\d+(-\d+)?', field):
+                raise ValueError('OpenMM alignment requires comma-separated atom IDs or ranges')
+            ids = [int(i) for i in field.split('-')]
+            if not 1 <= ids[0] <= ids[-1] <= n:
+                raise ValueError(f'Alignment IDs must be in dry topology order from 1 to {n}')
+
+        template = None
+        if not nosp and self.pyscf_settings is None:
+            template = next((p for p in (segment / 'orca_sp.inp', job / 'simulation/orca_sp.inp')
+                             if p.is_file()), None)
+            if template is None:
+                raise FileNotFoundError('Provide orca_sp.inp beside trajectory.dcd for ORCA ranking')
+        work = segment / 'analysis'
+        work.mkdir()
+        dry_topology = 'LIG_dry.prmtop' if amber else 'system.psf'
+        wet_topology = 'LIG_solv.prmtop' if amber else 'solvated.psf'
+        shutil.copyfile(job / setup / dry_topology, work / dry_topology)
+        if template:
+            shutil.copyfile(template, work / 'orca_sp.inp')
+        commands = ['parm ' + (dry_topology if dry else wet_topology), 'trajin ../trajectory.dcd']
+        if not dry:
+            shutil.copyfile(job / setup / wet_topology, work / wet_topology)
+            commands.append('autoimage')
+            if n < len(structure.atoms):
+                # Solvents, extra points and counterions all follow the dry solute.
+                commands.append(f'strip !@1-{n}')
+        commands.extend([f'align @{self.alignMask} first', 'trajout dry_aligned.nc netcdf nobox', 'run', 'quit'])
+        self.homefolder = str(work)
+        os.chdir(work)
+        self.createInput('\n'.join(commands) + '\n', 'align_dry')
+        self.align()
 
     def rankClusters(self):
         """
@@ -434,10 +548,17 @@ end
         """
 
 
+        if qmmm and engine == 'openmm':
+            raise ValueError('QM/MM ranking requires an AMBER trajectory')
+        if qmmm and self.pyscf_settings is not None:
+            raise ValueError('QM/MM cluster ranking requires the ORCA backend')
         opt = False
         self.qmmm = qmmm
         self.pyconsolv = self.checkPyConSolv()
-        if self.pyconsolv is False:
+        if engine == 'openmm':
+            self._prepare_openmm(nosp)
+            self.cluster(clustering, engine)
+        elif self.pyconsolv is False:
             print(
                 'This simulation was not created using PyConSolv, but can still be analyzed. Skipping to clustering...\n')
             self.useMask(engine)
@@ -451,7 +572,8 @@ end
             self.align()
             self.cluster(clustering, engine)
         if not nosp:
-            self.checkORCAPath()
+            if self.pyscf_settings is None:
+                self.checkORCAPath()
             self.getReps()
             if self.qmmm:
                 print(Color.GREEN +
@@ -470,7 +592,7 @@ end
                 if min(cpu, multiplicity, iterations) < 1:
                     raise ValueError('QM/MM cpu, multiplicity and iterations must be positive')
                 self.setupQMMM(method, atoms, cpu, multiplicity, opt=opt, iterations=iterations)
-            if not self.qmmm and not self.checkORCAFile():
+            if self.pyscf_settings is None and not self.qmmm and not self.checkORCAFile():
                 raise FileNotFoundError('No calculation template. Provide orca_sp.inp in the simulation folder.')
             for rep in self.reps:
                 print('Running calculation for {}'.format(rep))

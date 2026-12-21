@@ -12,6 +12,7 @@ from .. import __version__
 from ..ConfGen import PyConSolv
 from ..interfaces.fftk import parseOrcaHessian
 from .headless import write_charges
+from .qm_backend import dispersion, pyscf_settings, pyscf_version
 from .inputparser import XYZ
 from .regional_charges import assemble_charges, validate_charge_budget, write_embedding
 from .regional_jobs import executable_key, file_digest, run_jobs, write_job_inputs
@@ -53,7 +54,7 @@ def _preview(source, regions, folder):
                     residues=_residues(model)[0])
         plan['regions'].append(site)
         print(f"Site {number}: metals {site['metals']}, {len(region.indices)} atoms including "
-              f"{len(region.boundary)} caps, cuts {site['cuts']}, residues {site['residues']}")
+              f"{len(region.boundary)} cap(s), cuts {site['cuts']}, residues {site['residues']}")
     plan['mm_ids'] = [i + 1 for i in sorted(remaining)]
     output = folder / 'plan.json'
     output.write_text(json.dumps(plan, indent=2) + '\n')
@@ -74,13 +75,13 @@ def _settings(region, groups, args, options):
                          '--fragment-charge and --fragment-multiplicity')
     dsp = spec.get('dispersion', options['dsp'])
     qm = dict(charge=charge, multiplicity=spin, method=spec.get('method', options['method']),
-              basis=spec.get('basis', options['basis']), dsp='' if dsp.lower() in ('n', 'none') else dsp,
+              basis=spec.get('basis', options['basis']), dsp=dispersion(args.qm_backend, dsp),
               cpcm=options['solvent'], cpu=options['cpu'], memory=options['memory'])
     for key in ('method', 'basis', 'dsp'):
         value = qm[key]
         if (key != 'dsp' and not value.strip()) or len(value.splitlines()) > 1:
-            raise ValueError(f'Invalid ORCA keyword string for {key}')
-    return dict(qm=qm, fragment_charges=spec.get('fragment_charges', {}),
+            raise ValueError(f'Invalid QM keyword string for {key}')
+    return dict(qm=qm, qm_backend=args.qm_backend, fragment_charges=spec.get('fragment_charges', {}),
                 resp_engine=args.resp_engine, forcefield=args.forcefield)
 
 
@@ -103,8 +104,11 @@ def _worker(cache=None):
     lines = model.read_text().splitlines()
     count = int(lines[0])
     relax = any(row.split()[0].upper() == 'H' for row in lines[2:] if row.strip())
-    conf = PyConSolv(str(model), resp_engine=data['resp_engine'],
-                     headless=dict(fragment_charges=data['fragment_charges'], cache=cache))
+    conf = PyConSolv(str(model), resp_engine=data['resp_engine'], qm_backend=data['qm_backend'],
+                     headless=dict(fragment_charges=data['fragment_charges'], cache=cache,
+                                   pyscf=data.get('pyscf', {})))
+    conf.qm_fit_charges = data['regional_resp']
+    conf.qm_hydrogens_only = True
     if not conf.setup(**data['qm'], opt=relax, prepare_ions=False,
                       customOrcaInput=_HYDROGEN_OPT if relax else None):
         raise RuntimeError('Regional setup failed')
@@ -116,16 +120,17 @@ def _worker(cache=None):
         for stage in ('opt', 'freq'):
             inp = qm / stage / f'orca_{stage}.inp'
             shutil.copyfile(base / 'environment.pc', inp.parent / 'environment.pc')
-            inp.write_text(data['directive'] + '\n' + inp.read_text())
-    if not conf.orca(opt=relax, freq=True):
-        raise RuntimeError('Regional ORCA calculation failed')
+            if conf.qm_backend == 'orca':
+                inp.write_text(data['directive'] + '\n' + inp.read_text())
+    if not conf.run_qm(opt=relax, freq=True):
+        raise RuntimeError('Regional QM calculation failed')
     freq = qm / 'freq'
     start = (folder / 'input.xyz').read_text().splitlines()[2:]
     end = (freq / 'input.xyz').read_text().splitlines()[2:]
     for first, last in zip(start, end, strict=True):
         before, after = first.split(), last.split()
         if len(after) != 4 or after[0].upper() != before[0].upper():
-            raise ValueError('Regional ORCA optimization changed the atom order')
+            raise ValueError('Regional QM optimization changed the atom order')
         coords = list(map(float, after[1:]))
         if not all(map(isfinite, coords)) or (before[0].upper() != 'H'
                                               and dist(coords, map(float, before[1:])) > 1e-3):
@@ -163,7 +168,7 @@ def _assemble(path, root, job, args, options, md):
     plan = _preview(source, regions, root / 'preview')
     if args.plan_regions:
         return 1
-    conf = PyConSolv(str(path), resp_engine=args.resp_engine, headless=job)
+    conf = PyConSolv(str(path), resp_engine=args.resp_engine, headless=job, qm_backend=args.qm_backend)
     if options['solvent'] not in conf.solventsImplemented:
         raise ValueError(f"Unknown solvent {options['solvent']}")
     if options['solvent'] == 'custom' or (args.forcefield == 'charmm' and options['solvent'] != 'Water'):
@@ -178,8 +183,16 @@ def _assemble(path, root, job, args, options, md):
     if regional_resp:
         validate_charge_budget(source, options['charge'], charges, regions,
                                [spec['qm']['charge'] for spec in settings])
-    tools = ['orca']
-    if regional_resp:
+    tools = []
+    if args.qm_backend == 'pyscf':
+        from ..interfaces.pyscf_engine import validate_options
+        for spec in settings:
+            spec['pyscf'] = job.get('pyscf', {})
+            params = {k: v for k, v in spec['qm'].items() if k not in ('cpcm', 'dsp')}
+            validate_options(**pyscf_settings(spec['pyscf'], **params))
+    else:
+        tools.append('orca')
+    if regional_resp and args.qm_backend == 'orca':
         tools.extend(['orca_vpot'] if args.resp_engine == 'internal' else ['Multiwfn', 'orca_2mkl'])
     if args.forcefield == 'amber':
         tools.extend(['MCPB.py', 'antechamber', 'parmchk2', 'sqm'])
@@ -189,6 +202,8 @@ def _assemble(path, root, job, args, options, md):
 
     # Freeze chemistry on full-system restart. Concurrency and scheduler settings may change.
     key = dict(version=__version__, executables=executable_key(tools), amberhome=os.getenv('AMBERHOME'))
+    if args.qm_backend == 'pyscf':
+        key['pyscf'] = pyscf_version()
     signature = dict(key=key, source=original_hash, radius=args.radius, options=options,
                      md=md, forcefield=args.forcefield, charge_method=args.charge_method,
                      sites=settings, config={k: v for k, v in job.items() if k not in
@@ -221,7 +236,7 @@ def _assemble(path, root, job, args, options, md):
         if job.get('cache'):
             command.append(job['cache'])
         jobs.append(dict(directory=directory, inputs=write_job_inputs(directory, files),
-                         command=command, outputs=['regional'], key=key,
+                         command=command, outputs=['regional'], key=key, threaded=args.qm_backend == 'pyscf',
                          cpu=options['cpu'], memory=options['memory']))
     outcomes = run_jobs(jobs, workers=job.get('workers', 1), scheduler=job.get('scheduler', 'local'),
                         slurm=job.get('slurm'), cache=job.get('cache'))

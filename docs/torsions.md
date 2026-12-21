@@ -6,6 +6,39 @@ Use this workflow for **one connected ligand** with a matching dry AMBER or CHAR
 
 Give the ligand in 3D MOL, SDF or XYZ format with explicit hydrogens in the same order as the dry topology. Use a single record. MOL or SDF preserves assigned bonds. For XYZ, RDKit infers bonds using the specified molecular charge. Confirm the bond graph and selected atom IDs in `scan.json` before using compute time.
 
+Select the QM backend during `prepare`. The `run` and `fit` commands read that choice from `scan.json`. Older scan directories default to ORCA. Both backends run sequentially and can resume interrupted work. The angle step must divide 360 and be at most 45 degrees. The grid starts at −180° and excludes +180°. Each point has a rotated `input.xyz`. Inspect the relaxed structures for changes in bonding or conformational jumps.
+
+### PySCF
+
+Install the PySCF and OpenMM extras to prepare, run and fit scans using Python. Supply a PySCF method and a separate basis name. The defaults are PBE0 and def2-SVP without a dispersion correction. The PySCF scan uses an isolated ligand. The memory setting is in MB per core, so the example below gives PySCF a total budget of 8000 MB.
+
+```sh
+python -m pip install '.[pyscf,openmm]'
+pyconsolv torsions prepare butane.sdf scan-pyscf --qm-backend pyscf \
+    --method PBE0 --basis def2-SVP --step 15 --cpu 4 --memory 2000
+pyconsolv torsions run scan-pyscf
+```
+
+For a small working example, run the following in a fresh directory with PySCF installed. The explicit quartet selects the two hydrogens flanking the O–O bond. This inexpensive test method is for checking the workflow.
+
+```sh
+cat > peroxide.xyz <<'XYZ'
+4
+Hydrogen peroxide in angstroms
+O 0 0 0
+O 1.47 0 0
+H -0.084 0.957 0
+H 1.554 0 0.957
+XYZ
+pyconsolv torsions prepare peroxide.xyz peroxide-scan --qm-backend pyscf \
+    --dihedral 3 1 2 4 --method HF --basis sto-3g --step 45
+pyconsolv torsions run peroxide-scan
+```
+
+Each of the eight points produces `pyscf.log`, the relaxed `scan.xyz` and a `pyscf.json` record with the energy in hartree and the software versions. Repeat `run` to reuse verified points. A changed input, setting, version or optimized geometry triggers recalculation. The fitter checks the input and output hashes and rejects mixed software versions or a torsion more than 1° from the target.
+
+### ORCA
+
 ```sh
 pyconsolv torsions prepare butane.sdf scan --step 15 --cpu 4 --memory 2000
 pyconsolv torsions run scan
@@ -19,13 +52,13 @@ pyconsolv torsions prepare pentane.mol pentane-scan \
     --method 'PBE0 def2-SVP D4' --charge 0 --multiplicity 1
 ```
 
-The default method is PBE0 def2-SVP D4 with Opt and TightSCF. `--memory` sets ORCA's `%maxcore` in MB **per process**. The angle step must divide 360 and be at most 45 degrees. The first point is −180° and the grid excludes +180°. Each point has a rotated `input.xyz` and an ORCA `scan.inp` that fixes the starting dihedral with zero-based atom indices.
+The ORCA backend is the default. The default method is PBE0 def2-SVP D4 with Opt and TightSCF. Include the basis in the ORCA `--method` string. `--memory` sets ORCA's `%maxcore` in MB **per process**. Each ORCA `scan.inp` fixes the starting dihedral with zero-based atom indices.
 
 Place ORCA on PATH for `run`. It processes jobs sequentially and stops on failure. Repeat the command to resume. To distribute work manually, run each optimization in its point directory, saving stdout to `scan.out` and keeping the optimized `scan.xyz`. Keep output timestamps at least as recent as both inputs. Before fitting, PyConSolv requires normal termination, convergence, a final single-point energy, the expected element order and an angle within 1° of the target. Inspect the relaxed structures for changes in bonding or conformational jumps.
 
 ## Subtract the MM baseline and fit
 
-Install OpenMM 8 or later. Give the PyConSolv job directory as the second positional path. The default AMBER workflow reads `MCPB_setup/LIG_dry.prmtop` and `LIG_dry.inpcrd`. CHARMM reads `system.psf`, `system.pdb`, `system.rtf` and `system.prm` under `charmm_setup`. Set `CHARMM_TOPPAR` or supply the required base parameter files explicitly.
+Install OpenMM 8 or later. Use the completed scan directory as the first positional path, for example `scan-pyscf` for the PySCF butane example. Give the matching PyConSolv job directory as the second positional path. The default AMBER workflow reads `MCPB_setup/LIG_dry.prmtop` and `LIG_dry.inpcrd`. CHARMM reads `system.psf`, `system.pdb`, `system.rtf` and `system.prm` under `charmm_setup`. Set `CHARMM_TOPPAR` or supply the required base parameter files explicitly.
 
 ```sh
 pyconsolv torsions fit scan amber-job --order 3 --max-rmse 2
@@ -43,4 +76,4 @@ Successful fits produce `amber_fit/torsions.frcmod` or `charmm_fit/torsions.prm`
 
 Review the reported atom quartets and profiles, particularly barriers and minima. Replace the old proper terms for these exact types in a working copy of the force field, then rebuild the topology. Adding both old and new terms would double count their contributions. Verify the rebuilt MM energies on the scan frames and on independent conformers before production. Type changes may affect other molecules using the same parameters.
 
-The regression suite exercises n-butane with test AMBER and CHARMM parameters, shared parameters in n-pentane and a fresh rigid hydrogen peroxide QM scan with optional PySCF. It uses a test executable for ORCA process handling. These checks do not validate a specific production level of theory or an installed ORCA version.
+The regression suite exercises n-butane with test AMBER and CHARMM parameters, shared parameters in n-pentane and fresh rigid and relaxed hydrogen peroxide QM scans with PySCF. It uses a test executable for ORCA process handling. These checks do not validate a specific production level of theory or an installed ORCA version.

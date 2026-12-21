@@ -4,7 +4,7 @@ from .headless import ask
 
 
 class Cluster:
-    def __init__(self, clustering, engine='amber', options=None):
+    def __init__(self, clustering, engine='amber', options=None, forcefield='amber'):
         """
         Class to generate cpptraj input files for clustering
 
@@ -23,6 +23,7 @@ class Cluster:
 
         self.options = options
         self.engine = engine
+        self.forcefield = forcefield
         if engine == 'gromacs':
             self.suffix = 'xtc'
         else:
@@ -121,4 +122,6 @@ run
         template = getattr(self, self.clustering)
         if self.engine == 'gromacs':
             template = template.replace('LIG_dry.prmtop', 'LIG_dry.top')
+        elif self.engine == 'openmm' and self.forcefield == 'charmm':
+            template = template.replace('LIG_dry.prmtop', 'system.psf')
         return template.format(self.suffix, *args, number('sieve', 10))

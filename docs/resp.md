@@ -1,10 +1,14 @@
-# Experimental internal RESP fitting
+# Internal RESP fitting
+
+With `--qm-backend pyscf`, PyConSolv fits the molecular electrostatic potential directly from the converged density. Neither Multiwfn nor `orca_vpot` is required. The same single-stage solver and sampling shells are used by both backends. See the [PySCF water example](backends.md).
+
+## ORCA input and files
 
 ```sh
 pyconsolv input.xyz --charge 1 --resp-engine internal
 ```
 
-Set `--charge` to the net charge of the modeled structure. The default engine remains `multiwfn`. The internal engine performs a single-stage restrained electrostatic potential (RESP) fit in Python. ORCA still supplies the wavefunction and the electrostatic potential. Put the matching [orca_vpot executable](https://www.faccts.de/docs/orca/6.1/manual/contents/utilitiesvisualization/utilities.html#orca-vpot) on `PATH`.
+Set `--charge` to the net charge of the modeled structure. With ORCA the default engine remains `multiwfn`. The internal engine performs a single-stage restrained electrostatic potential (RESP) fit in Python. ORCA still supplies the wavefunction and the electrostatic potential. Put the matching [orca_vpot executable](https://www.faccts.de/docs/orca/6.1/manual/contents/utilitiesvisualization/utilities.html#orca-vpot) on `PATH`.
 
 For a restart, keep the completed job's `.out`, `.gbw`, SCF density (`.scfp` or the corresponding entry in `.densities`) and matching geometry. A frequency job uses `freq/input.xyz`. An optimization or single point uses `opt/orca_opt.xyz`. If the SCF density is missing, rerun ORCA with `! KeepDens`. Mixed files from different jobs can give incorrect charges even when the fit converges.
 

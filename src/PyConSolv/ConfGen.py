@@ -6,6 +6,7 @@ from pathlib import Path
 
 from . import __version__
 from .misc.headless import ask, write_charges
+from .misc.qm_backend import dispersion, pyscf_settings, pyscf_version, select_engines
 import numpy as np
 
 from .interfaces.cpptraj import CPPtraj
@@ -103,10 +104,13 @@ class PyConSolv:
         - self.map - map of atom id mapping to original file
     """
 
-    def __init__(self, path, resp_engine='multiwfn', headless=None):
-        if resp_engine not in ('multiwfn', 'internal'):
-            raise ValueError(f'Unsupported RESP engine: {resp_engine}')
-        self.resp_engine = resp_engine
+    def __init__(self, path, resp_engine=None, headless=None, qm_backend=None):
+        self.qm_backend = qm_backend or (headless or {}).get('qm_backend', 'orca')
+        self.resp_engine = select_engines(self.qm_backend, resp_engine)
+        self.qm_hydrogens_only = False
+        self.qm_fit_charges = True
+        self.qm_standalone = False
+        self.pyscf_settings = None
         self.headless = headless
         self.charge = 0
         self.fragment_full = False
@@ -182,6 +186,11 @@ class PyConSolv:
             - self.restarter - RestartFile object used for checking and writing restart file (see restart.py)
         """
         if os.path.exists(self.inputpath + '/pyconsolv.restart'):
+            folder = Path(self.inputpath, 'orca_calculations')
+            if (folder / 'pyscf-job.json').exists() != (self.qm_backend == 'pyscf'):
+                raise ValueError('QM backend changed on restart. Use a fresh calculation directory.')
+            if (folder / 'qm-only').exists() != self.qm_standalone:
+                raise ValueError('Cannot mix --qm-only and topology jobs. Use a fresh calculation directory.')
             self.restarter = RestartFile(self.inputpath)
             self.restart = self.restarter.getstate()
             print(Color.PURPLE + 'Restart file found!\n' + Color.END)
@@ -238,6 +247,8 @@ class PyConSolv:
             amount = int(input('Number of counterions: '))
         if ion not in self.counterIonsImplemented or type(amount) is not int or amount <= 0:
             raise ValueError('Provide a supported counterion and positive integer counterion_count')
+        if ion == 'custom' and self.qm_backend == 'pyscf':
+            raise ValueError('Custom ion generation requires ORCA')
         if ion == 'custom':
             self.ionParamPath = os.path.abspath(ask(settings, 'ion_xyz', 'Custom counterion XYZ path: '))
             chargeIon = int(ask(settings, 'ion_charge', 'Counterion charge: '))
@@ -248,7 +259,7 @@ class PyConSolv:
         self.counterion_count = amount
         filename.write_text(f'{ion} {amount}\n')
 
-    def setup(self, charge: int = 0, method: str = 'PBE0', basis: str = 'def2-SVP', dsp: str = 'D4',
+    def setup(self, charge: int = 0, method: str = 'PBE0', basis: str = 'def2-SVP', dsp: str = None,
               cpcm: str = 'Water', cpu: int = 12, multiplicity: int = 1, memory: int = 2000,
               opt: bool = True, customOrcaInput: str = None, prepare_ions: bool = True) -> int:
         """
@@ -269,6 +280,24 @@ class PyConSolv:
         Class variables:
         """
         self.charge = charge
+        dsp = dispersion(self.qm_backend, dsp)
+        if self.qm_backend == 'pyscf':
+            pyscf_version()
+            if cpcm == 'custom' or (self.headless or {}).get('counterion') == 'custom':
+                raise ValueError('Custom solvent or ion generation requires ORCA')
+            if customOrcaInput and not self.qm_hydrogens_only:
+                raise ValueError('Custom ORCA templates cannot run with PySCF')
+            self.pyscf_settings = pyscf_settings((self.headless or {}).get('pyscf', {}),
+                                                charge=charge, multiplicity=multiplicity,
+                                                method=method, basis=basis, cpu=cpu, memory=memory)
+            from .interfaces.pyscf_engine import validate_options
+            validate_options(**self.pyscf_settings)
+            if self.restart:
+                root = Path(self.inputpath)
+                initial = root / 'input.xyz.original'
+                if ((Path(self.path) != root / 'input.xyz' and Path(self.path).read_bytes() != initial.read_bytes())
+                        or (root / 'input.xyz').read_bytes() != (root / 'orca_calculations/opt/input.xyz').read_bytes()):
+                    raise ValueError('PySCF input changed on restart. Use a fresh calculation directory.')
         overwrite = None if self.headless is None else self.headless.get('overwrite', False)
         if not self.restart and overwrite is False:
             for folder in ('orca_calculations', 'MCPB_setup', 'equilibration', 'simulation'):
@@ -297,14 +326,20 @@ class PyConSolv:
             self.xyz.prepareInput(self.inputpath + '/input.xyz')
             self.xyz = None
             setup = Setup(self.inputpath + '/' + self.inputFile, charge=charge, multi=multiplicity, memory=memory, opt=opt,
-                          overwrite=overwrite, resp_engine=self.resp_engine)
-            if customOrcaInput:
+                          overwrite=overwrite, resp_engine=self.resp_engine, qm_backend=self.qm_backend)
+            if customOrcaInput and self.qm_backend == 'orca':
                 setup.orca_inp = customOrcaInput
             setup.Method(method, basis, dsp, cpcmname, cpu, self.epsilon, self.refrac)
             self.status = setup.run()
             if self.status == 0:
                 error('Setup')
                 return 0
+
+            qm_root = Path(self.inputpath, 'orca_calculations')
+            if self.qm_standalone:
+                (qm_root / 'qm-only').touch()
+            if self.pyscf_settings is not None:
+                (qm_root / 'pyscf-job.json').write_text(json.dumps(self.pyscf_settings, indent=2) + '\n')
 
         if cpcmname == 'custom':
             for name in ('SLV.mol2', 'SLV.frcmod'):
@@ -342,12 +377,57 @@ class PyConSolv:
         f.write(cpcmname)
         f.close()
 
-        print(Color.GREEN + 'Setup is complete, moving on to ORCA calculations...\n' + Color.END)
+        print(f'Setup complete. QM backend: {self.qm_backend}')
+        if self.pyscf_settings is not None:
+            epsilon = self.pyscf_settings.get('epsilon')
+            print('PySCF gas phase' if epsilon is None else f'PySCF C-PCM dielectric: {epsilon}')
 
         self.map = self.mapper()
 
         self.restarter = RestartFile(self.inputpath)
 
+        return 1
+
+    @restore_directory
+    def qm_only(self, **options):
+        """Run geometry, a Cartesian Hessian and RESP without any topology tools."""
+        self.qm_standalone = True
+        self.checkRestart()
+        if not self.setup(prepare_ions=False, **options):
+            return 0
+        if not self.run_qm(opt=options.get('opt', True), freq=True):
+            return 0
+        folder = Path(self.inputpath, 'orca_calculations/freq')
+        self._runRESP(str(folder), 'orca_freq', options.get('cpu', 12))
+        print(f'QM results in {folder}')
+        return 1
+
+    def run_qm(self, opt=True, freq=None):
+        """Dispatch the selected backend and verify a completed PySCF stage before reuse."""
+        if self.regional_charges is not None:
+            if self.restart < 2:
+                # The MM framework stays fixed. No full-system wavefunction is produced.
+                source = Path(self.inputpath, 'input.xyz')
+                shutil.copyfile(source, Path(self.inputpath, 'orca_calculations/opt/orca_opt.xyz'))
+                shutil.copyfile(source, Path(self.MCPB, 'input.xyz'))
+                self.restarter.write('orca')
+            return 1
+        if self.qm_backend == 'orca':
+            return 1 if self.restart >= 2 else self.orca(opt=opt, freq=freq)
+        from .interfaces.pyscf_jobs import run_pyscf, verify_pyscf
+        do_freq = self.hasMetal if freq is None else freq
+        verify = self.restart >= 2
+        if not verify:
+            self.restarter.write('setup')
+        execute = verify_pyscf if verify else run_pyscf
+        result = execute(self.inputpath, self.pyscf_settings, opt=opt, freq=do_freq,
+                         hydrogens_only=self.qm_hydrogens_only, fit_charges=self.qm_fit_charges)
+        if not verify:
+            if not do_freq:
+                shutil.copyfile(Path(self.inputpath, 'orca_calculations/opt/orca_opt.xyz'),
+                                Path(self.MCPB, 'input.xyz'))
+            self.restarter.write('orca')
+        print(f"PySCF energy: {result['energy_hartree']:.12f} Ha")
         return 1
 
     def orca(self, opt: bool = True, freq: bool = None):
@@ -361,18 +441,12 @@ class PyConSolv:
                               True → always run FREQ.
         Class variables:
         """
+        if self.qm_backend != 'orca':
+            raise ValueError('This job uses PySCF. Call run_qm() to dispatch its QM backend.')
         try:
             self.restarter.write('setup')
         except AttributeError:
             return 0
-
-        if self.regional_charges is not None:
-            # MM coordinates stay fixed. No full-system wavefunction is produced.
-            source = Path(self.inputpath, 'input.xyz')
-            shutil.copyfile(source, Path(self.inputpath, 'orca_calculations/opt/orca_opt.xyz'))
-            shutil.copyfile(source, Path(self.MCPB, 'input.xyz'))
-            self.restarter.write('orca')
-            return 1
 
         do_freq = self.hasMetal if freq is None else freq
 
@@ -479,6 +553,10 @@ class PyConSolv:
             rows = self.regional_charges.read_text().splitlines()
             ordered = [rows[self.map.mapAtom(i + 1) - 1] for i in range(len(rows))]
             Path(directory, orcaname + '.molden.chg').write_text('\n'.join(ordered) + '\n')
+        elif self.qm_backend == 'pyscf':
+            # The PySCF solver fits the converged density before releasing it.
+            if not Path(directory, orcaname + '.molden.chg').is_file():
+                raise ValueError('Missing PySCF RESP charges. Check the calculation log.')
         elif self.resp_engine == 'internal':
             from .interfaces.resp import fit_orca_resp
             fit_orca_resp(directory, orcaname, self.charge)
@@ -490,7 +568,7 @@ class PyConSolv:
         charges = (folder / (orcaname + '.molden.chg')).read_text().splitlines()
         records = [line.split() for line in charges if line.strip()]
         if not records or any(len(row) < 5 for row in records) or [r[0].upper() for r in records] != expected:
-            raise ValueError('RESP atom order does not match the ORCA geometry')
+            raise ValueError('RESP atom order does not match the QM geometry')
         values = [float(row[-1]) for row in records]
         if not np.isfinite(values).all() or abs(sum(values) - self.charge) > 0.01:
             raise ValueError('RESP charges do not match the requested molecular charge')
@@ -571,7 +649,7 @@ class PyConSolv:
 
         if use_qm:
             amberInterface.checkQMOrder(self.MCPB)
-            print(Color.GREEN + 'Converting ORCA output to MCPB.py compatible input...\n' + Color.END)
+            print(Color.GREEN + 'Converting the QM Hessian to MCPB.py compatible input...\n' + Color.END)
             faker = Faker(self.inputpath + '/orca_calculations/freq/')
             faker.fakecrds()
             faker.fakeforce()
@@ -992,7 +1070,7 @@ class PyConSolv:
 
     @restore_directory
     def runCharmm(self, charge: int = 0, method: str = 'PBE0', basis: str = 'def2-SVP',
-                  dsp: str = 'D4', cpu: int = 12, memory: int = 2000,
+                  dsp: str = None, cpu: int = 12, memory: int = 2000,
                   solvent: str = 'Water', multiplicity: int = 1, opt: bool = True,
                   box: int = 20, ion_concentration: float = 0.15,
                   charge_method: str = 'resp', _fragment=None):
@@ -1000,6 +1078,8 @@ class PyConSolv:
         self.startInfo()
         if solvent.lower() != 'water':
             raise ValueError('CHARMM setup currently supports --solvent Water (TIP3P)')
+        if self.qm_backend == 'pyscf' and charge_method != 'resp':
+            raise ValueError('Water-interaction charges require ORCA')
         if charge_method not in ('resp', 'water-interaction'):
             raise ValueError('Unknown CHARMM charge method')
         charmm = CharmmInterface(os.path.join(self.inputpath, 'charmm_setup'))
@@ -1013,7 +1093,7 @@ class PyConSolv:
                           prepare_ions=False):
             return 0
         use_freq = bool(self.hasMetal) and _fragment is None and not self.regional_models
-        if self.restart < 2 and not self.orca(opt=opt, freq=use_freq):
+        if not self.run_qm(opt=opt, freq=use_freq):
             return 0
 
         root = Path(self.inputpath, 'orca_calculations')
@@ -1130,7 +1210,7 @@ class PyConSolv:
         return out
 
     @restore_directory
-    def run(self, charge: int = 0, method: str = 'PBE0', basis: str = 'def2-SVP', dsp: str = 'D4', cpu: int = 12,
+    def run(self, charge: int = 0, method: str = 'PBE0', basis: str = 'def2-SVP', dsp: str = None, cpu: int = 12,
             memory: int = 2000,
             solvent: str = 'Water', multiplicity: int = 1, engine: str = 'amber', opt: bool = True, box: int = 20, rst: bool = False,
             cart: str = None, cartstr: int = 100):
@@ -1169,9 +1249,8 @@ class PyConSolv:
         if rst:
             self.checkRT()
 
-        if self.restart < 2:
-            if self.orca(opt=opt, freq=False if self.fragment_full else None) == 0:
-                return 0
+        if not self.run_qm(opt=opt, freq=False if self.fragment_full else None):
+            return 0
 
         if self.restart < 3:
             if self.antechamber() == 0:

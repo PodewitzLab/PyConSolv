@@ -7,6 +7,7 @@ from pathlib import Path
 
 from PyConSolv import __version__
 from PyConSolv.misc.headless import load_config
+from PyConSolv.misc.qm_backend import dispersion, pyscf_settings, pyscf_version, select_engines
 
 
 def positive(value):
@@ -24,11 +25,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog='PyConSolv', fromfile_prefix_chars='@',
                                      description='Parametrize an XYZ structure or analyze a trajectory.',
                                      epilog='Use pyconsolv torsions --help for QM scans and torsion fitting.')
-    parser.add_argument('input', help='XYZ file, prepared job directory, or trajectory basename for analysis')
+    parser.add_argument('input', help='XYZ file, prepared job directory, trajectory basename or OpenMM trajectory.dcd')
     parser.add_argument('--headless', action='store_true', help='disable GUI and terminal prompts')
     parser.add_argument('--config', metavar='JOB.json', help='headless job settings, including fragment_charges')
-    parser.add_argument('--resp-engine', choices=['multiwfn', 'internal'], default='multiwfn',
-                        help='RESP fitter (default multiwfn, experimental internal engine uses orca_vpot)')
+    parser.add_argument('--qm-backend', choices=['orca', 'pyscf'], help='QM engine (default orca)')
+    parser.add_argument('--qm-only', action='store_true',
+                        help='stop after geometry, Hessian and RESP without building an MM topology')
+    parser.add_argument('--resp-engine', choices=['multiwfn', 'internal'],
+                        help='ORCA defaults to Multiwfn. PySCF uses internal RESP.')
     parser.add_argument('--fragment-charge', type=int, help='charge of the capped substructure')
     parser.add_argument('--fragment-multiplicity', type=positive, help='multiplicity of the capped substructure')
     # parametrization
@@ -74,15 +78,15 @@ def main(argv=None):
 
     # ORCA settings
     parser.add_argument('-m', '--method', default='PBE0', type=str,
-                        help='ORCA optimization/frequency calculations method of choice, default PBE0')
-    parser.add_argument('-d', '--dispersion', default='D4', type=str,
-                        help='ORCA optimization/frequency calculations dispersion correction, default D4, N for no dispersion')
+                        help='QM method of choice, default PBE0')
+    parser.add_argument('-d', '--dispersion', default=None, type=str,
+                        help='ORCA dispersion (default D4). PySCF uses no dispersion correction.')
     parser.add_argument('-b', '--basis', default='def2-SVP', type=str,
                         help='basis set to be used for calculations, default def2-SVP')
     parser.add_argument('-p', '--cpu', default=12, type=positive,
                         help='number of cpu cores to be used for calculations, default 12')
     parser.add_argument('-mem', '--memory', default=None, type=positive,
-                        help='ORCA %%maxcore in MB per core, default 2000 for new jobs')
+                        help='QM memory in MB per core, default 2000 for new jobs')
     parser.add_argument('-mult', '--multiplicity', default=1, type=positive,
                         help='multiplicity of the system, default 1')
     # analysis
@@ -115,8 +119,11 @@ def main(argv=None):
                 job['scheduler'] = args.scheduler
             if args.workers:
                 job['workers'] = args.workers
-        post = args.engine == 'openmm' or args.validate
-        if args.analyze and (regional or post):
+        post = (args.engine == 'openmm' and not args.analyze) or args.validate
+        if args.qm_only and (post or regional or args.analyze or args.fragment or args.restraint
+                             or args.cartesianrst or args.charge_method != 'resp' or args.engine != 'amber'):
+            raise ValueError('--qm-only requires a standalone full-structure calculation with RESP')
+        if args.analyze and (regional or post or args.openmm):
             raise ValueError('Region setup, validation and OpenMM require parametrization or a job directory')
         path = Path(args.input).resolve()
         if args.engine == 'openmm' and (args.restraint or args.cartesianrst):
@@ -125,6 +132,16 @@ def main(argv=None):
             if regional or args.fragment or args.regional_resp or args.embedding:
                 raise ValueError('Region selection requires an XYZ file')
             return postprocess(path, args, job)
+        args.qm_backend = args.qm_backend or (job or {}).get('qm_backend', 'orca')
+        args.resp_engine = select_engines(args.qm_backend, args.resp_engine)
+        args.dispersion = dispersion(args.qm_backend, args.dispersion)
+        if args.qm_backend == 'pyscf':
+            if args.qmmm or args.charge_method != 'resp':
+                raise ValueError('QM/MM ranking and water-interaction charges require ORCA')
+            if not (args.plan_regions or args.edit_regions or args.nosp and args.analyze):
+                pyscf_version()
+        elif 'pyscf' in (job or {}) and not (args.plan_regions or args.edit_regions):
+            raise ValueError('The pyscf settings require --qm-backend pyscf')
         if not regional and (args.embedding or args.regional_resp or args.workers or args.scheduler
                              or set(job or {}) & {'regions', 'workers', 'scheduler', 'slurm',
                                                  'regional_resp', 'embedding', 'mm_charges'}):
@@ -176,6 +193,12 @@ def dispatch(args, job):
         cluster = args.cluster or input('Clustering method (kmeans, dbscan, dpeaks, hierarchical): ')
         analysis = Analysis(path=str(path), alignMask=mask, memory=args.memory,
                             options=job.get('analysis', {}) if job is not None else None)
+        analysis.forcefield = args.forcefield
+        analysis.openmm_params = (job or {}).get('openmm', {}).get('params')
+        if args.qm_backend == 'pyscf':
+            analysis.pyscf_settings = pyscf_settings(
+                (job or {}).get('pyscf', {}), method=args.method, basis=args.basis,
+                charge=args.charge, multiplicity=args.multiplicity, cpu=args.cpu, memory=args.memory or 2000)
         return analysis.run(clustering=cluster, nosp=args.nosp, engine=args.engine, qmmm=args.qmmm)
 
     if path.suffix.lower() != '.xyz' or not path.is_file():
@@ -196,7 +219,7 @@ def dispatch(args, job):
         raise ValueError('Headless --restraint requires restraints in the job file')
 
     options = dict(charge=args.charge, method=args.method, basis=args.basis,
-                   dsp='' if args.dispersion.lower() in ('n', 'none') else args.dispersion,
+                   dsp=args.dispersion,
                    cpu=args.cpu, memory=args.memory or 2000, solvent=args.solvent,
                    multiplicity=args.multiplicity, opt=args.noopt, box=args.box)
     md = dict(engine=args.engine, rst=args.restraint, cart=args.cartesianrst, cartstr=args.cartesianrststr)
@@ -211,13 +234,17 @@ def dispatch(args, job):
         return run_independent(path, job, args, options, md)
     if args.fragment:
         from PyConSolv.misc.Task import Task
-        task = Task(str(path), resp_engine=args.resp_engine, headless=job)
+        task = Task(str(path), resp_engine=args.resp_engine, headless=job, qm_backend=args.qm_backend)
         return task.fragment(**options, **md, radius=args.radius, forcefield=args.forcefield,
                              fragment_charge=args.fragment_charge, fragment_multiplicity=args.fragment_multiplicity,
                              charge_method=args.charge_method)
 
     from PyConSolv.ConfGen import PyConSolv
-    conf = PyConSolv(str(path), resp_engine=args.resp_engine, headless=job)
+    conf = PyConSolv(str(path), resp_engine=args.resp_engine, headless=job, qm_backend=args.qm_backend)
+    if args.qm_only:
+        options.pop('box')
+        options['cpcm'] = options.pop('solvent')
+        return conf.qm_only(**options)
     if args.forcefield == 'charmm':
         return conf.runCharmm(**options, charge_method=args.charge_method)
     return conf.run(**options, **md)

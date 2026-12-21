@@ -27,14 +27,14 @@ with open(path.join(here, 'requirements.txt')) as requirements_file:
                     if not line.startswith('#')]
 setup(
     name="PyConSolv",
-    version="1.1.0rc2",
+    version="1.1.0rc3",
     description="A package for conformer generation of transition-metal-containing complexes",
     long_description=readme,
     author="Radu Alexandru Talmazan",
     author_email="radu.talmazan@tuwien.ac.at",
     python_requires='>={}'.format('.'.join(str(n) for n in min_version)),
     install_requires=requirements,
-    extras_require={"openmm": ["openmm>=8"]},
+    extras_require={"openmm": ["openmm>=8"], "pyscf": ["pyscf>=2.12"]},
     zip_safe=False,
     license="GPLv3",
     classifiers=[

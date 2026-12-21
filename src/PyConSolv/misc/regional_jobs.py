@@ -215,7 +215,7 @@ def store_artifacts(cache, directory, outputs, key):
 _SLURM_KEYS = {'partition', 'account', 'time', 'qos', 'constraint'}
 
 
-def _submit(root, command, digest, cpu, memory, options, pending, sources):
+def _submit(root, command, digest, cpu, memory, options, pending, sources, threaded=False):
     # Persist a token before calling sbatch. A crashed controller must never
     # blindly enqueue a second copy, even if it missed the sbatch response.
     token = uuid4().hex
@@ -224,7 +224,8 @@ def _submit(root, command, digest, cpu, memory, options, pending, sources):
     _replace_text(script,
         '#!/bin/sh\n' + shlex.join(command) +
         f'\ncode=$?\nprintf "%s\\n" "$code" > {marker}.tmp && mv {marker}.tmp {marker}\nexit "$code"\n')
-    args = ['sbatch', '--parsable', '--nodes=1', f'--ntasks={cpu}', '--cpus-per-task=1',
+    tasks, threads = (1, cpu) if threaded else (cpu, 1)
+    args = ['sbatch', '--parsable', '--nodes=1', f'--ntasks={tasks}', f'--cpus-per-task={threads}',
             f'--mem-per-cpu={memory}M', '--output=regional.log',
             '--job-name=pyconsolv-' + token]
     args.extend(f'--{key}={options[key]}' for key in sorted(_SLURM_KEYS & options.keys()))
@@ -312,7 +313,7 @@ def _run(job, scheduler, cache, options, stop):
                 raise RuntimeError('Job cancelled before launch')
             archive_artifacts(root, outputs)
             if scheduler == 'slurm':
-                _submit(root, command, digest, cpu, memory, options, pending, sources)
+                _submit(root, command, digest, cpu, memory, options, pending, sources, job.get('threaded', False))
             else:
                 with (root / 'regional.log').open('w') as stream:
                     status = subprocess.run(command, cwd=root, stdin=subprocess.DEVNULL,

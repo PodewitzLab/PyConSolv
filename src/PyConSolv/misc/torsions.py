@@ -5,6 +5,7 @@ terms replace matching proper torsions, retaining all other MM interactions.
 """
 import argparse
 import csv
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -15,6 +16,7 @@ import numpy as np
 from rdkit import Chem
 from rdkit.Chem import Lipinski, rdDetermineBonds, rdMolTransforms
 
+from .. import __version__
 from ..interfaces.calculate import orca_executable, terminated_normally
 from ..interfaces.fftk import HARTREE_TO_KCAL
 
@@ -91,20 +93,39 @@ def _points(directory, spec):
             yield scan, quartet, angle, folder
 
 
-def prepare(source, directory, *, dihedrals=None, step=15, method='PBE0 def2-SVP D4',
-            charge=0, multiplicity=1, cpu=1, memory=2000):
+def _backend(backend):
+    # Earlier scan directories contain only ORCA jobs.
+    if backend not in ('orca', 'pyscf'):
+        raise ValueError(f'Unsupported torsion QM backend: {backend}')
+    return backend
+
+
+def prepare(source, directory, *, dihedrals=None, step=15, method=None,
+            charge=0, multiplicity=1, cpu=1, memory=2000, qm_backend='orca', basis=None):
     """Prepare independent optimizations starting at uniformly rotated geometries."""
     if step <= 0 or 360 % step or step > 45:
         raise ValueError('Step must be a positive divisor of 360 up to 45 degrees')
+    _backend(qm_backend)
+    if method is None:
+        method = 'PBE0 def2-SVP D4' if qm_backend == 'orca' else 'PBE0'
     if min(multiplicity, cpu, memory) < 1 or not method.strip() or len(method.splitlines()) != 1:
-        raise ValueError('Provide positive memory, CPU, multiplicity and one ORCA method line')
+        raise ValueError('Provide positive memory, CPU, multiplicity and one method line')
+    if qm_backend == 'pyscf':
+        if basis is None:
+            basis = 'def2-SVP'
+        if not basis.strip() or len(basis.splitlines()) != 1:
+            raise ValueError('Provide a PySCF basis name')
+    elif basis is not None:
+        raise ValueError('For ORCA, include the basis in --method')
     mol = _ligand(source, charge)
     selected = dihedrals or rotors(mol)
     _validate_rotors(mol, selected)
     spec = dict(dihedrals=selected, step=step, charge=charge, multiplicity=multiplicity,
-                method=method, cpu=cpu, memory=memory,
+                qm_backend=qm_backend, method=method, cpu=cpu, memory=memory,
                 elements=[a.GetSymbol() for a in mol.GetAtoms()],
                 bonds=[[b.GetBeginAtomIdx()+1, b.GetEndAtomIdx()+1] for b in mol.GetBonds()])
+    if qm_backend == 'pyscf':
+        spec['basis'] = basis
     directory.mkdir(parents=True, exist_ok=False)
     for scan, quartet, angle, folder in _points(directory, spec):
         rotated = Chem.Mol(mol)
@@ -114,7 +135,8 @@ def prepare(source, directory, *, dihedrals=None, step=15, method='PBE0 def2-SVP
             raise ValueError(f'Degenerate torsion at {quartet}')
         folder.mkdir(parents=True)
         (folder / 'input.xyz').write_text(Chem.MolToXYZBlock(rotated, precision=10))
-        (folder / 'scan.inp').write_text(_deck(spec, quartet))
+        if qm_backend == 'orca':
+            (folder / 'scan.inp').write_text(_deck(spec, quartet))
     (directory / 'scan.json').write_text(json.dumps(spec, indent=2))
     print(f'Prepared {len(selected)} torsions with {360//step} points each in {directory}')
     return spec
@@ -140,9 +162,75 @@ def _energy(log):
     return float(energies[-1])
 
 
+def _pyscf_signature(folder, spec, quartet, target):
+    settings = json.dumps([spec, quartet, target], sort_keys=True, allow_nan=False)
+    return hashlib.sha256(settings.encode() + (folder / 'input.xyz').read_bytes()).hexdigest()
+
+
+def _pyscf_result(folder, spec, quartet, target):
+    """Return one verified PySCF point without importing a QM package at fit time."""
+    data = json.loads((folder / 'pyscf.json').read_text())
+    xyz = folder / 'scan.xyz'
+    if (not isinstance(data, dict)
+            or not isinstance(data.get('backend'), dict)
+            or data['backend'].get('name') != 'pyscf'
+            or data.get('input_sha256') != _pyscf_signature(folder, spec, quartet, target)
+            or data.get('xyz_sha256') != hashlib.sha256(xyz.read_bytes()).hexdigest()
+            or type(data.get('energy_hartree')) not in (int, float)
+            or not np.isfinite(data['energy_hartree'])):
+        raise ValueError(f'Stale or invalid PySCF result in {folder}')
+    return (_checked_geometry(xyz, spec['elements'], quartet, target),
+            data['energy_hartree'], data['backend'])
+
+
+def _run_pyscf(directory, spec):
+    try:
+        import pyscf
+    except ImportError as exc:
+        raise RuntimeError('Install the PyConSolv pyscf extra to run PySCF scans') from exc
+    from ..interfaces.pyscf_engine import calculate
+
+    backend = dict(name='pyscf', version=pyscf.__version__, pyconsolv=__version__)
+    settings = {key: spec[key] for key in ('charge', 'multiplicity', 'method', 'basis', 'cpu', 'memory')}
+    for _, quartet, target, folder in _points(directory, spec):
+        try:
+            if _pyscf_result(folder, spec, quartet, target)[2] == backend:
+                continue
+        except (FileNotFoundError, ValueError):
+            pass
+        # Publish a receipt last. Interrupted or failed jobs must never be fitted.
+        receipt = folder / 'pyscf.json'
+        receipt.unlink(missing_ok=True)
+        signature = _pyscf_signature(folder, spec, quartet, target)
+        initial = _checked_geometry(folder / 'input.xyz', spec['elements'], quartet, target)
+        print(f'Running PySCF in {folder}')
+        result = calculate(spec['elements'], initial, **settings, optimize=True,
+                           dihedral=tuple(i-1 for i in quartet), log=str(folder / 'pyscf.log'))
+        energy = float(result['energy'])
+        if not np.isfinite(energy):
+            raise ValueError(f'Non-finite PySCF energy in {folder}')
+        if signature != _pyscf_signature(folder, spec, quartet, target):
+            raise RuntimeError(f'Input geometry changed during PySCF calculation in {folder}')
+        with TemporaryDirectory(dir=folder) as temp:
+            xyz = Path(temp, 'scan.xyz')
+            with xyz.open('w') as stream:
+                print(len(initial), 'PySCF constrained optimization', sep='\n', file=stream)
+                for element, row in zip(spec['elements'], result['coordinates'], strict=True):
+                    print(element, *(f'{x:.12f}' for x in row), file=stream)
+            _checked_geometry(xyz, spec['elements'], quartet, target)
+            data = dict(backend=backend, input_sha256=signature, xyz_sha256=hashlib.sha256(xyz.read_bytes()).hexdigest(),
+                        energy_hartree=energy)
+            staged = Path(temp, 'pyscf.json')
+            staged.write_text(json.dumps(data, indent=2))
+            xyz.replace(folder / xyz.name)
+            staged.replace(receipt)
+
+
 def run(directory):
-    """Execute ORCA sequentially, reusing only successfully completed points."""
+    """Run the prepared backend, reusing only successfully completed points."""
     spec = json.loads((directory / 'scan.json').read_text())
+    if _backend(spec.get('qm_backend', 'orca')) == 'pyscf':
+        return _run_pyscf(directory, spec)
     executable = orca_executable()
     if not executable:
         raise FileNotFoundError('Put orca on PATH to run the prepared torsion jobs')
@@ -195,14 +283,24 @@ def _checked_geometry(path, elements, quartet, target):
 
 def _scan_data(directory, spec):
     geometries, qm, scans = [], [], []
+    backend = _backend(spec.get('qm_backend', 'orca'))
+    previous = None
     for scan, quartet, target, folder in _points(directory, spec):
-        if (folder / 'scan.inp').read_text() != _deck(spec, quartet):
-            raise ValueError(f'Inconsistent ORCA settings in {folder}')
-        newest = max((folder / f).stat().st_mtime_ns for f in ('scan.inp', 'input.xyz'))
-        if min((folder / f).stat().st_mtime_ns for f in ('scan.xyz', 'scan.out')) < newest:
-            raise ValueError(f'Stale scan results in {folder}')
-        geometries.append(_checked_geometry(folder / 'scan.xyz', spec['elements'], quartet, target))
-        qm.append(_energy(folder / 'scan.out'))
+        if backend == 'pyscf':
+            coords, energy, version = _pyscf_result(folder, spec, quartet, target)
+            if previous is not None and version != previous:
+                raise ValueError('Different PySCF or PyConSolv versions in scan. Repeat torsions run.')
+            previous = version
+        else:
+            if (folder / 'scan.inp').read_text() != _deck(spec, quartet):
+                raise ValueError(f'Inconsistent ORCA settings in {folder}')
+            newest = max((folder / f).stat().st_mtime_ns for f in ('scan.inp', 'input.xyz'))
+            if min((folder / f).stat().st_mtime_ns for f in ('scan.xyz', 'scan.out')) < newest:
+                raise ValueError(f'Stale scan results in {folder}')
+            coords = _checked_geometry(folder / 'scan.xyz', spec['elements'], quartet, target)
+            energy = _energy(folder / 'scan.out')
+        geometries.append(coords)
+        qm.append(energy)
         scans.append(scan)
     return np.array(geometries), np.array(qm)*HARTREE_TO_KCAL, np.array(scans)
 
@@ -370,18 +468,20 @@ def _profile(path, directory, spec, qm, mm, scans, error):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='pyconsolv torsions', description=__doc__)
     commands = parser.add_subparsers(dest='action', required=True)
-    prep = commands.add_parser('prepare', help='identify ligand rotors and write constrained ORCA jobs')
+    prep = commands.add_parser('prepare', help='identify ligand rotors and prepare constrained QM jobs')
     prep.add_argument('source', type=Path, help='3D MOL, SDF or XYZ with explicit H, in topology order')
     prep.add_argument('directory', type=Path, help='new scan directory')
     prep.add_argument('--dihedral', action='append', dest='dihedrals', type=int, nargs=4,
                       help='four one-based atom IDs, repeat to select multiple rotors')
     prep.add_argument('--step', type=int, default=15, help='angular grid spacing in degrees')
-    prep.add_argument('--method', default='PBE0 def2-SVP D4', help='ORCA method and basis keywords')
+    prep.add_argument('--qm-backend', choices=['orca', 'pyscf'], default='orca')
+    prep.add_argument('--method', help='ORCA keywords (default PBE0 def2-SVP D4) or PySCF method (default PBE0)')
+    prep.add_argument('--basis', help='PySCF basis name (default def2-SVP)')
     prep.add_argument('--charge', type=int, default=0)
     prep.add_argument('--multiplicity', type=int, default=1)
     prep.add_argument('--cpu', type=int, default=1)
     prep.add_argument('--memory', type=int, default=2000, help='MB per core')
-    commands.add_parser('run', help='run or resume prepared ORCA jobs').add_argument('directory', type=Path)
+    commands.add_parser('run', help='run or resume prepared QM jobs').add_argument('directory', type=Path)
     fitting = commands.add_parser('fit', help='subtract matching MM energies and fit periodic terms')
     fitting.add_argument('directory', type=Path)
     fitting.add_argument('job', type=Path, help='PyConSolv job containing the matching dry ligand topology')

@@ -7,7 +7,7 @@ Start in a checkout with Python 3.10 or later. These commands exercise the optio
 ```sh
 python -m venv .venv
 . .venv/bin/activate
-python -m pip install '.[openmm]' pytest build pyscf packmol
+python -m pip install '.[pyscf,openmm]' pytest build packmol
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python -m pytest -q
 python -m build
 python -m pip install --no-deps --force-reinstall dist/*.whl
@@ -37,6 +37,14 @@ On the Python 3.12 validation run, the water and Li₂F₂ relative RMS errors w
 The platinum dimer tests independence and atom mapping. The two equivalent sites agree to within 0.01 *e* for Pt on the test geometry. Fitted Pt charges are sensitive to the electronic structure model. With LANL2DZ/ECP on Pt, initial RHF calculations with STO-3G on the other atoms gave about −0.37 *e*. Density-fitted RHF with 6-31G* on the other atoms gave about +0.12 *e*. These partial charges should not be used to assign an oxidation state. Validate the choice of basis, cut, embedding and level of theory before using a fit.
 
 For the recorded cisplatin case, OpenMM minimization gave about 0.096 Å aligned RMSD and 180 cm⁻¹ sorted frequency RMSE. The latter is a diagnostic of differences from the QM reference. A separate 20-step CPU run on the 6,251-atom solvated system checked finite energies only. The system needs independent equilibration. The CHARMM dynamics test uses a small water model with test parameters.
+
+## Backend checks for 1.1.0rc3
+
+Run `python -m pytest -q -rs` with both extras installed. Verify that the PySCF and OpenMM checks run. The [backend examples](backends.md) exercise the installed CLI.
+
+- PySCF tests compare H₂ Hessians with independent energy curvatures, optimize water, exercise spin-polarized DFT and fit charges on real electronic densities. A two-worker lithium fluoride test exercises mapped regional fits.
+- A separate bridged-platinum smoke run used RHF/STO-3G with Pt LANL2DZ/ECP, hydrogen relaxation, two fresh Hessians and two internal fits. The CHARMM projection gave the same Pt–N and Pt–Cl force constants at both sites. The run used illustrative linker charges, test ligand types and simulated downstream topology and solvation steps.
+- An eight-point PySCF relaxed peroxide scan tests constrained optimization. OpenMM tests include AMBER cisplatin and CHARMM water. A separate 6,251-atom periodic cisplatin run continued from 20 to 40 steps. The DCD tests use real trajectories and mock CPPTRAJ.
 
 ## Before publishing a stable release
 

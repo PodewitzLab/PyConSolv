@@ -254,6 +254,15 @@ echo '173;test-cluster'
         self.assertEqual(run_jobs([job], **settings), ['resumed'])
         self.assertFalse((root / '.pyconsolv-pending.json').exists())
 
+    def test_pyscf_slurm_allocation_uses_threads(self):
+        settings = self.simulated_queue()
+        job = dict(self.job(), threaded=True)
+        self.simulate('squeue', '/bin/sh queued.sh > regional.log\necho RUNNING\n')
+        self.assertEqual(run_jobs([job], **settings), ['ran'])
+        args = (Path(job['directory']) / 'submissions').read_text().splitlines()
+        for arg in ('--ntasks=1', '--cpus-per-task=4', '--mem-per-cpu=3456M'):
+            self.assertIn(arg, args)
+
     def test_slurm_interruption_recovery_and_pending_inputs(self):
         settings = self.simulated_queue()
         job = self.job()
