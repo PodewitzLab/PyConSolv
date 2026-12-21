@@ -1,45 +1,57 @@
-import os
 import shutil
 import unittest
-import filecmp
-from ..src.PyConSolv.interfaces.amber import amberInterface
+from pathlib import Path
+
+from tests.helpers import REFERENCE, TESTFILES, TempDir
+from PyConSolv.interfaces.amber import amberInterface
 
 
 class TestSetup(unittest.TestCase):
     def setUp(self):
-        self.testRefPath = os.path.split(__file__)[0] + '/TestReference/'
-        self.testFilePath = os.path.split(__file__)[0] + '/Testfiles/'
-        db_file = os.path.split(__file__)[0] + '/../src/PyConSolv/db/atom-radius.txt'
-        db_metal_file = os.path.split(__file__)[0] + '/../src/PyConSolv/db/metal-radius.txt'
-        # run functions of inputparser
-        self.amber = amberInterface(self.testFilePath)
-        self.metalbonds_ref = ['0-1 @N1', '0-5 @N5', '0-9 @Cl9', '0-10 @Cl10']
-        self.connections_ref = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10']
+        # amberInterface changes cwd, so restore it even after a failed test.
+        tmp = TempDir()
+        self.work = Path(tmp.__enter__())
+        self.addCleanup(tmp.__exit__, None, None, None)
+        self.reference = Path(REFERENCE) / 'MCPB_setup'
+        self.reduced = Path(TESTFILES) / 'input.in'
+        self.amber = amberInterface(str(self.work))
 
     def test_inputFileGenerator(self):
-        metals = 'PT'
-        ligands = ['B','C','D','E']
-        self.amber.inputFileGenerator(metals,ligands)
-        result = filecmp.cmp(self.testFilePath + 'input.in',
-                    self.testRefPath + '/MCPB_setup/input_reduced.in')
-        os.remove(self.testFilePath + 'input.in')
-        self.assertTrue(result)
+        self.amber.inputFileGenerator('PT', ['B', 'C', 'D', 'E'])
+        self.assertEqual((self.work / 'input.in').read_text(), self.reduced.read_text())
 
     def test_readMetalBonds(self):
-        metalbonds = self.amber.readMetalBonds(self.testRefPath + '/MCPB_setup/')
-        self.assertListEqual(self.metalbonds_ref, metalbonds, 'Metalbonds should be the same')
+        metalbonds = self.amber.readMetalBonds(str(self.reference))
+        self.assertEqual(metalbonds, ['0-1 @N1', '0-5 @N5', '0-9 @Cl9', '0-10 @Cl10'])
 
     def test_readConnections(self):
-        connections = self.amber.readConnections(self.testRefPath + '/MCPB_setup/')
-        self.assertListEqual(self.connections_ref, connections, 'Connections should be the same')
+        connections = self.amber.readConnections(str(self.reference))
+        self.assertEqual(connections, [str(i) for i in range(11)])
 
     def test_checkMCPBBonds(self):
-        shutil.copytree(self.testRefPath + '/MCPB_setup/', self.testFilePath + '/MCPB_setup/')
-        shutil.copyfile(self.testRefPath + '/MCPB_setup/input_reduced.in', self.testFilePath + '/MCPB_setup/input.in')
-        result = self.amber.checkMCPBBonds(self.testFilePath + '/MCPB_setup/')
-        result =  filecmp.cmp(self.testFilePath + '/MCPB_setup/input.in',self.testRefPath + '/MCPB_setup/input.in')
-        shutil.rmtree(self.testFilePath + '/MCPB_setup/')
-        self.assertTrue(result)
+        for name in ('metalConnections', 'LIG_standard.fingerprint'):
+            shutil.copyfile(self.reference / name, self.work / name)
+        target = self.work / 'input.in'
+        shutil.copyfile(self.reduced, target)
+
+        # The recorded MCPB run contains all four Pt bonds, including
+        # duplicated chloride LINKs. Do not request further bonds.
+        self.assertTrue(self.amber.checkMCPBBonds(str(self.work)))
+        self.assertEqual(target.read_text(), self.reduced.read_text())
+
+        # Simulate MCPB missing both Pt-Cl bonds. The expected second pass
+        # adds exactly these two bonds using one-based atom numbers.
+        fingerprint = self.work / 'LIG_standard.fingerprint'
+        lines = fingerprint.read_text().splitlines(keepends=True)
+        fingerprint.write_text(''.join(line for line in lines
+                                       if not (line.startswith('LINK ') and '-CL' in line)))
+        self.assertFalse(self.amber.checkMCPBBonds(str(self.work)))
+        self.assertEqual(target.read_text(), (self.reference / 'input.in').read_text())
+
+        with self.assertRaisesRegex(ValueError, '1-10, 1-11'):
+            self.amber.checkMCPBBonds(str(self.work))
+        self.assertEqual(target.read_text(), (self.reference / 'input.in').read_text())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1,71 +1,45 @@
-import os
+import shutil
 import unittest
-import filecmp
-from ..src.PyConSolv.misc.filestructure import Setup
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from tests.helpers import TESTFILES
+from PyConSolv.misc.filestructure import Setup
 
 
 class TestSetup(unittest.TestCase):
     def setUp(self):
-        self.testRefPath = os.path.split(__file__)[0] + '/TestReference/'
-        self.testFilePath = os.path.split(__file__)[0] + '/Testfiles/'
-        self.setup = Setup(self.testFilePath + '/input.xyz', charge=0)
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        self.input = self.work / 'input.xyz'
+        shutil.copyfile(Path(TESTFILES) / 'input.xyz', self.input)
+        self.setup = Setup(str(self.input), charge=0, memory=4321)
 
     def test_createFolders(self):
         self.setup.createFolders()
-        sum = 0
-        if os.path.exists(self.testFilePath + '/equilibration'):
-            sum += 1
-            os.rmdir(self.testFilePath + '/equilibration')
-        if os.path.exists(self.testFilePath + '/simulation'):
-            sum += 1
-            os.rmdir(self.testFilePath + '/simulation')
-        if os.path.exists(self.testFilePath + '/MCPB_setup'):
-            sum += 1
-            os.rmdir(self.testFilePath + '/MCPB_setup')
-        if os.path.exists(self.testFilePath + '/orca_calculations/opt'):
-            sum += 1
-            os.rmdir(self.testFilePath + '/orca_calculations/opt')
-        if os.path.exists(self.testFilePath + '/orca_calculations/freq'):
-            sum += 1
-            os.rmdir(self.testFilePath + '/orca_calculations/freq')
-        if os.path.exists(self.testFilePath + '/orca_calculations'):
-            sum += 1
-            os.rmdir(self.testFilePath + '/orca_calculations')
-        self.assertEqual(sum,6,'There should be 6 checks completed for 5 directories')
+        for directory in ('equilibration', 'simulation', 'MCPB_setup', 'orca_calculations',
+                          'orca_calculations/opt', 'orca_calculations/freq'):
+            with self.subTest(directory=directory):
+                self.assertTrue((self.work / directory).is_dir())
+
     def test_createFiles(self):
-        method = 'BP86'
-        basis = 'def2-TZVP'
-        dsp = 'D3'
-        solvent = 'CH2Cl2'
-        cpu = 8
-
-        self.setup.Method(method = method, basis = basis, DSP = dsp, CPCM=solvent, CPU = cpu)
-        os.mkdir(self.testFilePath + '/orca_calculations/')
-        os.mkdir(self.testFilePath + '/orca_calculations/opt')
-        os.mkdir(self.testFilePath + '/orca_calculations/freq')
+        self.setup.Method(method='BP86', basis='def2-TZVP', DSP='D3', CPCM='CH2Cl2', CPU=8)
+        self.setup.createFolders()
         self.setup.createFiles()
-        sum = 0
-        if filecmp.cmp(self.testFilePath + '/orca_calculations/opt/orca_opt.inp',
-                       self.testRefPath + '/orca_calculations/opt/orca_opt.inp'):
-            sum += 1
-            os.remove(self.testFilePath + '/orca_calculations/opt/orca_opt.inp')
+        for path, operation in [('orca_calculations/opt/orca_opt.inp', 'OPT'),
+                                ('orca_calculations/freq/orca_freq.inp', 'FREQ'),
+                                ('simulation/orca_sp.inp', 'SP')]:
+            with self.subTest(path=path):
+                lines = (self.work / path).read_text().splitlines()
+                self.assertEqual([line.rstrip() for line in lines], [
+                    '! BP86 def2-TZVP D3', '! ' + operation, '! CPCM(CH2Cl2)', '',
+                    '%PAL NPROCS 8 END', '%maxcore 4321', '',
+                    '%scf', 'maxiter 350', 'end', '', '* xyzfile 0 1 input.xyz',
+                ])
+        self.assertEqual((self.work / 'orca_calculations/opt/input.xyz').read_bytes(),
+                         (Path(TESTFILES) / 'input.xyz').read_bytes())
 
-        if filecmp.cmp(self.testFilePath + '/orca_calculations/freq/orca_freq.inp',
-                       self.testRefPath + '/orca_calculations/freq/orca_freq.inp'):
-            sum += 1
-            os.remove(self.testFilePath + '/orca_calculations/freq/orca_freq.inp')
-
-        if os.path.exists(self.testFilePath + '/orca_calculations/opt/input.xyz'):
-            if filecmp.cmp(self.testFilePath + '/orca_calculations/opt/input.xyz',
-                           self.testRefPath + '/orca_calculations/opt/input.xyz'):
-                sum += 1
-            os.remove(self.testFilePath + '/orca_calculations/opt/input.xyz')
-
-        os.rmdir(self.testFilePath + '/orca_calculations/opt')
-        os.rmdir(self.testFilePath + '/orca_calculations/freq')
-        os.rmdir(self.testFilePath + '/orca_calculations/')
-
-        self.assertEqual(sum, 3, 'Not all orca input files are identical')
 
 if __name__ == '__main__':
     unittest.main()

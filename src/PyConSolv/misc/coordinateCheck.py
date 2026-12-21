@@ -43,7 +43,7 @@ class XYZMapper:
         :param file str: path to the XYZ file to read
         :return: [N,3] numpy array with coordinates
         '''
-        return np.loadtxt(file, skiprows=2, dtype=object)[:,1:].astype(float)
+        return np.loadtxt(file, skiprows=2, dtype=object, ndmin=2)[:,1:].astype(float)
 
     def mapAtom(self, id: int) -> int:
         '''

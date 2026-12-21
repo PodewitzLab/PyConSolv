@@ -1,6 +1,7 @@
 import os
 import shutil
 import subprocess
+from pathlib import Path
 import numpy as np
 
 from .parmed import Parmed
@@ -47,26 +48,44 @@ class amberInterface:
         else:
             self.status = 1
 
-    def inputFileGenerator(self, metals: str, ligands: list):
+    def inputFileGenerator(self, metals, ligands: list):
         """
         Creates an input file for MCPB.py.
 
         Parameters:
-            :param string metals: basename of the metal containing files - string
+            :param metals: basename of the metal containing files - string or list of strings
             :param list[string] ligands: basename of the ligand containing files - list of strings
 
         Class variables:
             - self.inputfile = MCPB.py input file
         """
-        # TODO: change input file to handle multiple ion IDs
-        self.inputfile = '''original_pdb Full_PDB.pdb
+        # Handle both single metal (string) and multiple metals (list)
+        if isinstance(metals, str):
+            metals = [metals]
+
+        metals, ligands = list(metals), list(ligands)
+        if not metals or len(set(metals + ligands)) != len(metals) + len(ligands):
+            raise ValueError('MCPB requires metal ions and distinct metal and ligand residue names')
+
+        # Generate ion_ids (1-indexed, one for each metal)
+        ion_ids = ' '.join(str(i + 1) for i in range(len(metals)))
+
+        # Generate ion_mol2files line
+        ion_mol2files = ' '.join(f'{m}.mol2' for m in metals)
+
+        # Generate naa_mol2files and frcmod_files lines
+        naa_mol2files = '.mol2 '.join(ligands) + '.mol2' if ligands else ''
+        frcmod_files = '.frcmod '.join(ligands) + '.frcmod' if ligands else ''
+
+        self.inputfile = f'''original_pdb Full_PDB.pdb
 group_name LIG
 cut_off 2.8
-ion_ids 1
+ion_ids {ion_ids}
 software_version g16
-ion_mol2files {}.mol2
-naa_mol2files {}.mol2
-frcmod_files {}.frcmod\n'''.format(metals, '.mol2 '.join(ligands), '.frcmod '.join(ligands))
+ion_mol2files {ion_mol2files}
+'''
+        if ligands:
+            self.inputfile += f'naa_mol2files {naa_mol2files}\nfrcmod_files {frcmod_files}\n'
 
         f = open(self.path + '/input.in', 'w')
         f.write(self.inputfile)
@@ -111,6 +130,7 @@ frcmod_files {}.frcmod\n'''.format(metals, '.mol2 '.join(ligands), '.frcmod '.jo
             self.status = 1
         else:
             self.status = 0
+        return self.status
 
     def changeBoxSize(self, tleapfile: str,  sizeadd: int = 5):
         """
@@ -192,6 +212,7 @@ frcmod_files {}.frcmod\n'''.format(metals, '.mol2 '.join(ligands), '.frcmod '.jo
                 f.close()
                 return self.status
             i += 1
+        return self.status
 
     def runTleap(self):
         """
@@ -204,10 +225,10 @@ frcmod_files {}.frcmod\n'''.format(metals, '.mol2 '.join(ligands), '.frcmod '.jo
 
         tleapCommand = 'tleap -f LIG_tleap.in > tleap.log'
         calc = subprocess.run([tleapCommand], shell=True)
-        parmed = Parmed(self.path)
-        parmed.checkTop('LIG_solv')
-        parmed.checkTop('LIG_dry')
         if calc.returncode == 0:
+            parmed = Parmed(self.path)
+            parmed.checkTop('LIG_solv')
+            parmed.checkTop('LIG_dry')
             print('Tleap completed successfully\n')
             self.status = 1
         else:
@@ -231,7 +252,7 @@ frcmod_files {}.frcmod\n'''.format(metals, '.mol2 '.join(ligands), '.frcmod '.jo
             self.status = 1
         else:
             self.status = 0
-            return self.status
+        return self.status
 
     def equil(self, path: str, restrained_residue: str='1', restrain: str = None, cart: str = None, cartstr: int = 100):
         """
@@ -361,59 +382,49 @@ frcmod_files {}.frcmod\n'''.format(metals, '.mol2 '.join(ligands), '.frcmod '.jo
         f.close()
         return connections
 
+    @staticmethod
+    def checkQMOrder(path: str):
+        """A QM Hessian cannot be used with a differently ordered MCPB model."""
+        order = [int(i) for i in (Path(path) / 'Connections_old').read_text().split()]
+        if order != list(range(len(order))):
+            raise ValueError('Atom order changed during optimization. Restart from the optimized '
+                             'XYZ with --noopt before using the Hessian with MCPB.')
+
     def checkMCPBBonds(self, path: str):
+        """Request missing metal bonds by PDB serial, including bridging ligands.
+
+        The step-1 summary only reports whether *any* metal has a given
+        ligand. The standard fingerprint records the actual LINK pairs.
         """
-        Check whether all the bonds have been detected by MCPB.py. If not, the input.in file is modified to contain the additional bonds that are misssing.
-        This overcomes the lack of support for metal-C bonds by default in MCPB.py
+        path = Path(path)
+        detected = set()
+        with (path / 'LIG_standard.fingerprint').open() as source:
+            for line in source:
+                fields = line.split()
+                if fields and fields[0] == 'LINK':
+                    a, b = (int(field.split('-')[0]) for field in fields[1:3])
+                    detected.add(tuple(sorted((a, b))))
 
-        Parameters:
-            :param string path: full path to the folder containing the Connections file
-
-        Returns:
-            - Bool: False when connections are missing; True when all connections are present
-        Class variables:
-        """
-
-        flag = 0
-        residues = []
-        f = open(path + '/MCPB_s1.out', 'r')
-        for line in f:
-            if 'Metal Site Information' in line:
-                flag = 1
-                continue
-            if flag == 1:
-                if 'The following residues are in the Metal Site' in line:
-                    break
-                if '@' in line:
-                    residues.append(line.split()[0])
-        f.close()
-
-        metalbonds = self.readMetalBonds(path)
-        connections = self.readConnections(path)
-
-        inputAppend = []
-
-        for bond in metalbonds:
-            flag = 0
-            for el in residues:
-                if bond.split()[-1] in el:
-                    flag = 1
-            if flag == 0:
-                a = int(bond.split()[0].split('-')[0]) + 1  # MCPB.py counts from 1
-                tmp = bond.split()[0].split('-')[1]
-                b = int(connections.index(tmp)) + 1  # MCPB.py counts from 1
-                inputAppend.append('add_bonded_pairs {}-{}\n'.format(a, b))
-
-        if inputAppend == []:
+        missing = []
+        with (path / 'metalConnections').open() as source:
+            for line in source:
+                first, _, second = line.split()
+                pair = tuple(sorted((int(first) + 1, int(second) + 1)))
+                if pair not in detected:
+                    missing.append(f'{pair[0]}-{pair[1]}')
+                    detected.add(pair)
+        if not missing:
             return True
-        else:
-            print('Not all connections were autodetected by MCPB.py\n')
-            f = open(path + '/input.in', 'a')
-            for el in inputAppend:
-                print('Adding : {}\n'.format(el.split()[-1]))
-                f.write(el)
-            f.close()
-            return False
+
+        inputfile = path / 'input.in'
+        requested = {pair for line in inputfile.read_text().splitlines()
+                     if line.startswith('add_bonded_pairs ') for pair in line.split()[1:]}
+        if requested.intersection(missing):
+            raise ValueError('MCPB did not generate the requested metal bonds: ' + ', '.join(missing))
+        with inputfile.open('a') as output:
+            for pair in missing:
+                output.write(f'add_bonded_pairs {pair}\n')
+        return False
 
     def tleapChecker(self, path: str):
         """

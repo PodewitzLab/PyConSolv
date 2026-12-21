@@ -1,0 +1,10 @@
+{
+  "openmm": {
+    "platform": "CPU",
+    "max_iterations": 150,
+    "steps": 20,
+    "report_interval": 5,
+    "timestep_fs": 1.0,
+    "seed": 2026
+  }
+}

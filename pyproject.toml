@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "PyConSolv"
-version = "1.0.6.3.1"
+version = "1.1.0rc3"
 dynamic = ["dependencies"]
 authors = [
   { name="R. A. Talmazan", email="radu.talmazan@tuwien.ac.at" },
@@ -38,9 +38,19 @@ keywords = [
 [tool.hatch.metadata.hooks.requirements_txt]
 files = ["requirements.txt"]
 
+[project.optional-dependencies]
+openmm = ["openmm>=8"]
+pyscf = ["pyscf>=2.12"]
+
 [project.scripts]
 pyconsolv = "PyConSolv.pyconsolv:main"
 
 [project.urls]
 "Homepage" = "https://github.com/PodewitzLab/PyConSolv"
 "Bug Tracker" = "https://github.com/PodewitzLab/PyConSolv/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/PyConSolv"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src/PyConSolv", "tests", "docs", "Manual/Manual_v1.1.*", "tools", "LICENSE", "README.md", "pyproject.toml", "requirements.txt", "setup.py"]

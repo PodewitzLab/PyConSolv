@@ -1,11 +1,12 @@
-from ..misc.pathchecker import PATH
 import subprocess
+
 
 class CPPtraj:
     def __init__(self):
         self.program = 'cpptraj'
-        # self.status = PATH(self.program)
 
     def run(self, basename):
-        command = 'cpptraj {}.in > {}.log'.format(basename,basename)
-        calc = subprocess.run(command, shell=True)
+        with open(f'{basename}.log', 'w') as log:
+            result = subprocess.run([self.program, f'{basename}.in'], stdout=log, stderr=subprocess.STDOUT)
+        if result.returncode:
+            raise RuntimeError(f'cpptraj failed. Check {basename}.log')

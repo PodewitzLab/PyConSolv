@@ -1,158 +1,115 @@
+"""Run ORCA with absolute binary paths and validate completed jobs."""
 import os
+from pathlib import Path
+import shlex
 import shutil
 import subprocess
 
 from ..utils.colorgen import Color
 
 
+def terminated_normally(output):
+    """Check the footer, avoiding an unbounded read of large ORCA log files."""
+    output = Path(output)
+    if not output.is_file():
+        return False
+    with output.open('rb') as log:
+        log.seek(max(0, output.stat().st_size - 16384))
+        tail = log.read()
+        return (b'ORCA TERMINATED NORMALLY' in tail
+                and b'PyConSolv: ORCA job failed' not in tail)
+
+
+def orca_executable(name='orca'):
+    """Locate ORCA or a companion program from the same installation."""
+    orca = shutil.which('orca')
+    if orca:
+        binary = Path(orca).resolve().with_name(name)
+        if binary.is_file() and os.access(binary, os.X_OK):
+            return str(binary)
+    found = shutil.which(name)
+    return os.path.abspath(found) if found else None
+
+
 class Calculation:
-    def __init__(self, path):  #
-        """
-        Run ORCA calculations
-
-        Parameters:
-            - path = path that contains the input file. This will act as the root directory for the calculations.
-                     Geometry optimizations will be performed in path/opt, frequency calculations in path/freq
-
-        Class variables:
-            - self.orcapath = path to call ORCA executable
-            - self.path = root path for calculations
-            - self.original_wd = current working directory when calculations are started
-            - self.status = status of the calculation. 0 means an error occured and everything should be stopped
-        """
+    def __init__(self, path):
         self.orcapath = None
-        self.path = path
-        self.original_wd = os.getcwd()
+        self.path = Path(path).resolve()
         self.status = 0
 
     def checkpath(self):
-        """
-        Check if ORCA is available in PATH
+        self.orcapath = orca_executable()
+        self.status = int(bool(self.orcapath))
+        if self.orcapath:
+            print('Found ORCA at ' + self.orcapath)
+        else:
+            print(Color.RED + 'ORCA was not found. Is orca in your PATH?' + Color.END)
 
-        Parameters:
+    @staticmethod
+    def _complete(directory, stem):
+        artifact = '.hess' if stem == 'orca_freq' else '.xyz'
+        return (terminated_normally(directory / (stem + '.out'))
+                and all(p.is_file() and p.stat().st_size > 0
+                        for p in (directory / (stem + ext) for ext in (artifact, '.gbw'))))
 
-        Class variables:
-        """
+    def calculate(self, calctype: str, calcpath: str = '', resume: bool = False):
+        """Keep run_calc.sh for manual reruns, but never execute through a shell."""
         self.status = 0
-        self.orcapath = ''
-        systemPATH = os.environ.get('PATH', '').split(os.pathsep)
-        for el in systemPATH:
-            if 'orca' in el or 'ORCA' in el:
-                print('Found ORCA in: ' + el)
-                self.orcapath = el + '/orca '
-                self.status = 1
-                break
-        if self.orcapath == '':
-            print(Color.RED + 'ORCA was not found on your system... is it in your PATH?' + Color.END)
-            self.status = 0
-            return
-        else:
-            return
-
-    def calculate(self, calctype: str, calcpath: str = ''):
-        """
-        Run orca calculations
-
-        Parameters:
-            - calctype = type of calculation, sp, opt or freq
-
-        Class variables:
-        """
-        if calcpath != '':
-            loc = calcpath
-        else:
-            loc = '/'+calctype
-        if calctype == 'opt':
-            output = 'orca_opt.out'
-            inputfile = 'orca_opt.inp'
-            os.chdir(self.path + loc)
-            print('Running geometry optimization in ' + os.getcwd())
+        if calctype not in ('opt', 'sp', 'freq'):
+            raise ValueError(f'Unrecognized calculation type: {calctype}')
+        job = 'freq' if calctype == 'freq' else 'opt'
+        directory = self.path / (calcpath.lstrip('/') or job)
+        stem = 'orca_' + job
+        inp = directory / (stem + '.inp')
+        out = directory / (stem + '.out')
+        geometry = directory / 'input.xyz'
+        if calctype == 'freq':
+            optimized = self.path / 'opt' / 'orca_opt.xyz'
+            if not geometry.is_file() or geometry.read_bytes() != optimized.read_bytes():
+                shutil.copyfile(optimized, geometry)
+                resume = False
         elif calctype == 'sp':
-            loc = '/opt'
-            output = 'orca_opt.out'
-            inputfile = 'orca_opt.inp'
-            os.chdir(self.path + loc)
-            shutil.copyfile(self.path + loc + '/input.xyz',
-                                self.path + loc + '/orca_opt.xyz')
-            print('Running single point calculation in ' + os.getcwd())
-        elif calctype == 'freq':
-            output = 'orca_freq.out'
-            inputfile = 'orca_freq.inp'
-            os.chdir(self.path + loc)
-            print('Running frequency calculation in ' + os.getcwd())
-            shutil.copyfile(self.path + '/opt/orca_opt.xyz', self.path + '/freq/input.xyz')
-        else:
-            print(Color.RED + 'Unrecognized keyword for calculation!' + Color.END)
-            self.status = 0
+            shutil.copyfile(geometry, directory / 'orca_opt.xyz')
+
+        if (resume and self._complete(directory, stem)
+                and out.stat().st_mtime_ns >= max(inp.stat().st_mtime_ns, geometry.stat().st_mtime_ns)):
+            print(f'Reusing completed calculation in {directory}')
+            self.status = 1
             return
+        if not self.orcapath:
+            self.checkpath()
+            if not self.orcapath:
+                return
 
-        command = self.orcapath + inputfile + ' > ' + output
-        print(command)
-        f = open('run_calc.sh', 'w')
-        f.write('#!/bin/bash\n')
-        f.write(command)
-        f.close()
-        script = './run_calc.sh'
-        subprocess.run(['chmod u+x run_calc.sh'], shell=True)
-        calc = subprocess.run([script], stdin=None)
-        if calc.returncode == 0:
-            print('''
-            
-Calculation completed successfully!
-Moving on!
+        print(f'Running {calctype} calculation in {directory}')
+        command = [self.orcapath, inp.name]
+        script = directory / 'run_calc.sh'
+        script.write_text(f'#!/bin/bash\n{shlex.join(command)} > {out.name}\n')
+        script.chmod(0o700)
+        # ORCA may read a previous GBW as an initial guess. Leave restart
+        # files in place but make sure this invocation actually wrote its output.
+        required = ['.gbw']
+        if calctype != 'sp':
+            required.append('.hess' if calctype == 'freq' else '.xyz')
+        old = {}
+        for ext in required:
+            target = directory / (stem + ext)
+            if target.is_file():
+                old[target] = target.stat().st_mtime_ns
+        with out.open('w') as log:
+            calc = subprocess.run(command, cwd=directory, stdout=log, stderr=subprocess.STDOUT)
+        self.status = int(calc.returncode == 0 and self._complete(directory, stem)
+                          and all(p.stat().st_mtime_ns != t for p, t in old.items()))
+        if not self.status:
+            # Even a failed wrapper can leave a normal ORCA footer behind.
+            # A successful manual restart replaces the log including this marker.
+            with out.open('a') as log:
+                log.write('\nPyConSolv: ORCA job failed or produced incomplete output\n')
+            print(Color.RED + f'ORCA failed or produced incomplete output. Check {out}' + Color.END)
 
-            ''')
-            print('Generating molden input file from calculation..\n')
-            if calctype == 'freq':
-                command = 'orca_2mkl orca_freq -molden'
-            else:
-                command = 'orca_2mkl orca_opt -molden'
-            calc = subprocess.run([command], shell=True)
-            if calc.returncode == 0:
-                self.status = 1
-            else:
-                print(Color.RED + 'Could not create molden input file...\n' + Color.END)
-                self.status = 0
-            os.chdir(self.original_wd)
-            return
-
-        else:
-            print(
-                Color.RED + 'Something went wrong with the ORCA calculation, please check output files in '
-                + os.getcwd() + Color.END)
-            os.chdir(self.original_wd)
-            self.status = 0
-            return
-
-    def run(self,freq: bool = True, opt: bool = True) -> int:
-        """
-        Run all ORCA calculations
-
-        Parameters:
-            - freq: bool, when True, frequency calculations are also run
-
-        Class variables:
-
-        """
-        if not opt:
-            print('Geometry optimization will not be performed, only a single point energy calculation\n')
-        self.checkpath()
-        if self.status == 0:
-            print(Color.RED + 'Aborting calculation!' + Color.END)
-            return self.status
-        if opt:
-            self.calculate(calctype='opt')
-        else:
-            self.calculate(calctype='sp')
-
-        if self.status == 0:
-            print(Color.RED + 'Aborting calculation!' + Color.END)
-            return self.status
-        if freq:
-            self.calculate(calctype='freq')
-            if self.status == 0:
-                print(Color.RED + 'Aborting calculation!' + Color.END)
-                return self.status
-        print('ORCA calculations completed successfully!\n')
-        os.chdir(self.original_wd)
+    def run(self, freq: bool = True, opt: bool = True, resume: bool = False) -> int:
+        """Run optimization or single point followed by an optional frequency job."""
+        self.calculate('opt' if opt else 'sp', resume=resume)
+        if self.status and freq:
+            self.calculate('freq', resume=resume)
         return self.status
