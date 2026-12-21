@@ -193,6 +193,9 @@ class PyConSolv:
                 raise ValueError('Cannot mix --qm-only and topology jobs. Use a fresh calculation directory.')
             self.restarter = RestartFile(self.inputpath)
             self.restart = self.restarter.getstate()
+            if self.restart >= 3:
+                from .misc.atom_parameters import check_atom_restart
+                check_atom_restart(self.MCPB, (self.headless or {}).get('atom_parameters', {}))
             print(Color.PURPLE + 'Restart file found!\n' + Color.END)
             if not self.restart:
                 raise ValueError('Invalid pyconsolv.restart, check the last completed step')
@@ -496,7 +499,12 @@ class PyConSolv:
             window.destroy()
 
         # create mol2 files and run antechamber
-        self.xyz.writeMol2Files()
+        custom = (self.headless or {}).get('atom_parameters', {})
+        self.xyz.writeMol2Files(custom)
+        marker = Path(self.MCPB, 'atom_parameters.json')
+        if custom or marker.exists():
+            marker.write_text(json.dumps(custom, sort_keys=True, allow_nan=False))
+        self.xyz.writeConnections(self.MCPB)
         charges = dict(self.xyz.molNotCreated)
         ligands = self.xyz.ligands
         cache = (self.headless or {}).get('cache')
@@ -507,6 +515,10 @@ class PyConSolv:
         print('Generating frcmod files for ligands:\n')
         for filename in ligands:
             pdb, name = filename
+            if name in custom:
+                # The user supplied both files. Never overwrite with parmchk2
+                # or restore generated parameters from a previous run.
+                continue
             if cache:
                 # Single-atom ligands already have a generated, charged MOL2.
                 source = pdb if name in charges else name + '.mol2'
@@ -536,18 +548,18 @@ class PyConSolv:
         if self.hasMetal:  # if metal is detected, proceed with MCPB.py
             metals = self.xyz.metals
             self.xyz.writeMetalConnections(self.MCPB)  # write out metal connections file
-            self.xyz.writeConnections(self.MCPB)  # write out connections file
             # Pass all metal names to support multi-metal complexes
             metal_names = [m[1] for m in metals]
             self.amber.inputFileGenerator(metal_names, [lig[1] for lig in ligands])
             self.restarter.write('frcmod')
             return 1
 
-        else:  # if no metal, proceed with tleap, presumes only 1 ligand
+        else:  # RESP assembles disconnected solutes after this checkpoint
             if not ligands:
                 raise ValueError('No ligand found for AMBER parametrization')
-            for ext in ('.mol2', '.frcmod'):
-                shutil.copyfile(self.MCPB + '/' + ligands[0][1] + ext, self.MCPB + '/LIG' + ext)
+            if len(ligands) == 1:
+                for ext in ('.mol2', '.frcmod'):
+                    shutil.copyfile(self.MCPB + '/' + ligands[0][1] + ext, self.MCPB + '/LIG' + ext)
             self.amber.tleapNoMetalSolv(self.MCPB)
             self.restarter.write('frcmod')
             return 1
@@ -594,6 +606,7 @@ class PyConSolv:
             self.status = self._runRESP(self.inputpath + '/orca_calculations/opt/', 'orca_opt', cores)
             self.xyz.hasMetal = False
             self.xyz.readRESP(self.inputpath + '/orca_calculations/')
+            self.xyz.orderRESP(self.MCPB)
             chargeChanger = ChargeChanger()
 
             if len(residues) > 1:
@@ -605,8 +618,8 @@ class PyConSolv:
                 frcmodparser = frcmodParser(self.MCPB, residues)
                 frcmodparser.writeCombinedFrcmod()
             else:
-                 chargeChanger.change(self.MCPB + '/A.mol2',
-                                         self.MCPB + '/LIG.mol2', 'A', self.xyz.charges)
+                chargeChanger.change(self.MCPB + '/' + residues[0] + '.mol2',
+                                     self.MCPB + '/LIG.mol2', residues[0], self.xyz.charges)
         else:
             # A previous frequency calculation may still be on disk.
             # Fragment mode must use the full system's OPT wavefunction.

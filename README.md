@@ -179,14 +179,52 @@ Edit [the Markdown source](Manual/Manual_v1.1.md), then run `python tools/build_
 R. A. Talmazan and M. Podewitz, [PyConSolv: A Python Package for Conformer Generation of (Metal-Containing) Systems in Explicit Solvent](https://pubs.acs.org/doi/full/10.1021/acs.jcim.3c00798), *Journal of Chemical Information and Modeling* **63** (2023), 5400–5407.
 
 
-### Inspecting fragments and analyzing solvation
+### Inspecting fragments
 
 Use **View 3D** in the charge assignment or substructure review window to
 rotate the original coordinates. Labels use local one-based indices. PDB bonds
-are perceived by RDKit. XYZ previews show atomic positions. For boron-containing
-systems check the generated fragment names before setting `fragment_charges`.
-The fragment namer reserves B when boron occurs. This does not supply missing
-force-field parameters for boron.
+are perceived by RDKit. XYZ previews show atomic positions. Check the generated fragment names before setting `fragment_charges`.
+The fragment namer reserves single-atom symbols before assigning ligand
+names, including B whenever boron occurs. Aliases such as M2 are residue
+names only. PDB element columns and MOL2 atom types retain their own identities.
+For connectivity the bundled table uses the [Mantina et al. boron radius](https://pmc.ncbi.nlm.nih.gov/articles/PMC3658832/#T12)
+of 1.92 angstroms. Check inferred bonds, particularly near metals. Boron is
+not treated as an MCPB metal.
+
+### Supplying parameters for multiple isolated atoms (AMBER)
+
+Use the optional `atom_parameters` object in the same JSON as
+`fragment_charges`. Keys refer to generated **residue names**, not element
+names or atom numbers. Read `MCPB_setup/filenames.restart` and the corresponding
+PDB files to identify them. The following example illustrates the format with
+synthetic test values. Replace them with validated parameters before simulation.
+
+```json
+{
+  "fragment_charges": {"A": -1, "B": -1},
+  "atom_parameters": {
+    "A": {"element": "Cl", "type": "Z1", "mass": 35.45, "rmin_half": 2.0, "epsilon": 0.1},
+    "B": {"element": "Cl", "type": "Z2", "mass": 35.45, "rmin_half": 2.1, "epsilon": 0.2}
+  }
+}
+```
+
+- Each entry targets one isolated nonmetal atom in the ligand graph.
+  Use the canonical element spelling, mass in Da, AMBER Rmin/2 in angstroms
+  (not sigma), and well depth epsilon in kcal/mol. Charges still follow the
+  standard fragment-charge and RESP workflow.
+- Choose unused one- or two-character types. Avoid X and M/Y prefixes.
+  Reuse a type only for identical definitions. Check for collisions with
+  loaded force fields. The supplied sites bypass parmchk2 and ligand cache
+  lookup. Other fragments follow the normal pipeline.
+- Provide separate maps inside `substructure` or each `regions` entry when
+  needed. Labels are local to each model. Start in a fresh directory after
+  changing parameters or when migrating a job with formerly colliding names.
+- These settings supply mass and nonbonded terms only. Metal centers still
+  use MCPB. Covalently bound atoms in a multi-atom ligand still require a
+  force field with the appropriate bonded terms.
+
+### Solvation analysis
 
 For a separate solvent analysis run the following command on the **solvated**
 AMBER topology and matching periodic trajectory with cpptraj on PATH.

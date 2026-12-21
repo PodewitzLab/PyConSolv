@@ -9,7 +9,7 @@ from .fragmenting import Fragmentor
 
 
 GEOMETRY_KEYS = {'metals', 'radius', 'include', 'exclude'}
-SETTING_KEYS = {'charge', 'multiplicity', 'method', 'basis', 'dispersion', 'fragment_charges'}
+SETTING_KEYS = {'charge', 'multiplicity', 'method', 'basis', 'dispersion', 'fragment_charges', 'atom_parameters'}
 
 
 @dataclass

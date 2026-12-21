@@ -119,6 +119,7 @@ class XYZ:
 
         Class variables:
         """
+        self.Adjmat = None
         self.Dmat = np.empty((self.coords.shape[0], self.coords.shape[0]))
         self.Amat = np.empty((self.coords.shape[0], self.coords.shape[0]),
                              dtype='<U5')  # <U is better for string formatting due to less compatibility issues
@@ -168,20 +169,9 @@ class XYZ:
         Class variables:
         """
 
-        self.linkList = []
-        for i in range(self.Dmat.shape[0]):
-            temp = []
-            for j in range(self.Dmat.shape[1]):
-                a = self.Amat[i][j].split('-')
-                dist = self.db[a[0]] + self.db[a[1]]
-                if i == j:
-                    continue
-                if self.Dmat[i][j] <= dist * 0.6:
-                    if self.isMetal(a[0]) or self.isMetal(a[1]):
-                        continue
-                    else:
-                        temp.append(j)
-            self.linkList.append(temp)
+        if self.Adjmat is None:
+            self.generateAdjacencyMatrix()
+        self.linkList = [np.flatnonzero(row).tolist() for row in self.Adjmat]
 
     def connectedCompponents(self):
         """
@@ -256,9 +246,14 @@ class XYZ:
 
     def _residueNames(self):
         """Yield distinct PDB/MOL2 basenames, leaving room for MCPB's '1' suffix."""
-        # Reserve B when boron occurs so LEaP fragment variables cannot
-        # shadow the element. Do not infer a boron force field from its name.
-        used = {'B'} if any(atom.upper() == 'B' for atom in self.atoms) else set()
+        # Allocate against the entire molecule before writing any files.
+        # Single-atom names can collide even with an earlier fragment.
+        # Bonded C/H/N/... have numbered labels. Keep their established
+        # charge-map keys, but always reserve B for boron-containing jobs.
+        reserved = {self.atoms[group[0]].upper() for group in self.connected if len(group) == 1}
+        if any(atom.upper() == 'B' for atom in self.atoms):
+            reserved.add('B')
+        used = set()
         # Avoid names ending in 1: they can overwrite a final MOL2 file.
         aliases = (prefix + number for prefix in 'MNOPQRSTUVWXYZABCDEFGHIJKL'
                    for number in '23456789')
@@ -268,6 +263,8 @@ class XYZ:
                 name = element
             else:
                 name = ascii_uppercase[index] if index < len(ascii_uppercase) else None
+                if name in reserved:
+                    name = None
             if name is None or name in used:
                 name = next(aliases, None)
                 if name is None:
@@ -323,7 +320,7 @@ class XYZ:
         self.hasMetal = bool(self.metals)
         self.writeFilenames(path)
 
-    def writeMol2Files(self):
+    def writeMol2Files(self, overrides=None):
         """Match charges to residues by name. Distinct ions may share an element."""
         with open(Path(self.path) / 'chargeMap.dat') as source:
             rows = [line.split() for line in source if line.strip()]
@@ -332,6 +329,11 @@ class XYZ:
                 or {row[0] for row in rows} != set(names)):
             raise ValueError('chargeMap.dat must supply exactly one charge for each fragment: '
                              + ', '.join(names))
+        from .atom_parameters import atom_parameters
+        isolated = {key: records[0][76:78].strip()
+                    for key, records in zip(names, self.files)
+                    if len(records) == 2 and not self.isMetal(records[0][76:78].strip())}
+        custom = atom_parameters({} if overrides is None else overrides, isolated)
         charges = dict(rows)
         self.charges = [[name, charges[name]] for name in names]
         self.molNotCreated = []
@@ -343,6 +345,9 @@ class XYZ:
                 element = line[76:78].strip()
                 coords = [line[i:i + 8] for i in (30, 38, 46)]
                 atomtype = element.upper() if self.isMetal(element) else element
+                if name in custom:
+                    atomtype, frcmod = custom[name]
+                    (Path(self.path) / f'{name}.frcmod').write_text(frcmod)
                 # Each metal is a separate residue, but the atom label and
                 # type must still name the chemical element, e.g. M2-FE.
                 self.createMol2_new(name, coords, float(charge),
@@ -399,12 +404,19 @@ USER_CHARGES
             self.readFilenames(path + '/MCPB_setup')
         self.readRESP(path + '/orca_calculations', stage=resp_stage)
         self.readMAP(path + '/MCPB_setup')
-        order_path = Path(self.path) / 'Connections_old'
+        self.orderRESP(self.path)
+        self._writeFinalMol2()
+
+    def orderRESP(self, directory):
+        """Map the QM row order to the concatenated PDB order once per charge read."""
+        order_path = Path(directory) / 'Connections_old'
         if order_path.is_file():
             order = [int(i) for i in order_path.read_text().split()]
             if sorted(order) != list(range(len(self.charges))):
                 raise ValueError('RESP charges do not match the atoms in Connections_old')
             self.charges = [self.charges[i] for i in order]
+
+    def _writeFinalMol2(self):
         if [row[0] for row in self.map] != list(range(1, len(self.charges) + 1)):
             raise ValueError('MCPB fingerprint does not cover every RESP atom. Check metal-site connectivity.')
         self.chargeChanger = ChargeChanger()

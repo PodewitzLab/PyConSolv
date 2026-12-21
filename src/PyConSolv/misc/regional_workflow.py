@@ -81,8 +81,11 @@ def _settings(region, groups, args, options):
         value = qm[key]
         if (key != 'dsp' and not value.strip()) or len(value.splitlines()) > 1:
             raise ValueError(f'Invalid QM keyword string for {key}')
-    return dict(qm=qm, qm_backend=args.qm_backend, fragment_charges=spec.get('fragment_charges', {}),
-                resp_engine=args.resp_engine, forcefield=args.forcefield)
+    result = dict(qm=qm, qm_backend=args.qm_backend, fragment_charges=spec.get('fragment_charges', {}),
+                  resp_engine=args.resp_engine, forcefield=args.forcefield)
+    if 'atom_parameters' in spec:
+        result['atom_parameters'] = spec['atom_parameters']
+    return result
 
 
 def _check_residues(names, charges, total, label):
@@ -106,6 +109,7 @@ def _worker(cache=None):
     relax = any(row.split()[0].upper() == 'H' for row in lines[2:] if row.strip())
     conf = PyConSolv(str(model), resp_engine=data['resp_engine'], qm_backend=data['qm_backend'],
                      headless=dict(fragment_charges=data['fragment_charges'], cache=cache,
+                                   atom_parameters=data.get('atom_parameters', {}),
                                    pyscf=data.get('pyscf', {})))
     conf.qm_fit_charges = data['regional_resp']
     conf.qm_hydrogens_only = True

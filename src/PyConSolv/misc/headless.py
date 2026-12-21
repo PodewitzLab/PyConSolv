@@ -14,7 +14,7 @@ def load_config(filename):
         return str((path.parent / value).resolve())
 
     def validate(options, nested=False):
-        allowed = {"fragment_charges", "counterion", "counterion_count", "ion_xyz",
+        allowed = {"fragment_charges", "atom_parameters", "counterion", "counterion_count", "ion_xyz",
                    "ion_charge", "solvent_xyz", "epsilon", "refrac", "save_solvent",
                    "load_solvent", "restraints", "overwrite", "analysis"}
         if not nested:
@@ -26,7 +26,7 @@ def load_config(filename):
         unknown = set(options) - allowed
         if unknown:
             raise ValueError(f"Unknown job settings: {sorted(unknown)}")
-        for key in ("fragment_charges", "analysis", "openmm", "validation", "slurm", "pyscf"):
+        for key in ("fragment_charges", "atom_parameters", "analysis", "openmm", "validation", "slurm", "pyscf"):
             if key in options and not isinstance(options[key], dict):
                 raise ValueError(f"{key} must be a JSON object")
         for key in ("overwrite", "embedding", "regional_resp"):

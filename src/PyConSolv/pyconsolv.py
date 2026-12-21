@@ -184,6 +184,10 @@ def postprocess(path, args, job, *, preflight=False):
 
 
 def dispatch(args, job):
+    if job and args.forcefield != 'amber':
+        sections = [job, job.get('substructure', {}), *job.get('regions', [])]
+        if any(isinstance(section, dict) and 'atom_parameters' in section for section in sections):
+            raise ValueError('atom_parameters requires the AMBER force field')
     path = Path(args.input).resolve()
     if args.analyze:
         from PyConSolv.misc.analysis import Analysis
