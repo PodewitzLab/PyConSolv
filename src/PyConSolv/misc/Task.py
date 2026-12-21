@@ -98,6 +98,8 @@ class Task:
         if options is not None:
             options = {**options, **options.get('substructure', {})}
             options.pop('save_solvent', None)
+            # Fragment labels are local to the capped model.
+            options['atom_parameters'] = self.headless.get('substructure', {}).get('atom_parameters', {})
         model = PyConSolv(str(target), resp_engine=self.resp_engine, headless=options,
                           qm_backend=self.conf.qm_backend)
         model.qm_fit_charges = False

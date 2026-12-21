@@ -14,6 +14,7 @@ class FileParser:
         self.files = []
 
     def readfiles(self, ftype:str):
+        self.files = []
         for name in self.filelist:
             tmp = []
             f = open(self.path + ftype.format(name), 'r')
