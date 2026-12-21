@@ -137,9 +137,30 @@ Install the OpenMM backend with `python -m pip install '.[openmm]'` from the rep
 
 Use [`pyconsolv torsions`](docs/torsions.md) to prepare ligand scans, run or resume ORCA optimizations and fit periodic terms after subtracting the MM energy. The fit writes parameters for review and a CSV energy profile. Apply the replacement terms before rebuilding the topology.
 
+### Counterion box size
+
+For a polyatomic counterion (for example BARF-), tleap can reserve a very
+large initial volume before adding the requested `--box` padding. Inspect
+the final cell dimensions and solvent count before equilibration. Reducing
+padding alone may leave a large box. PyConSolv does not change the requested
+padding or replace the ion. See [the user report](https://github.com/PodewitzLab/PyConSolv/issues/75).
+
 ### Restarts and analysis
 
 Rerun the same command in the same directory after correcting a failed job. Preserve the geometry, charge, spin, force field and fragment settings. The file `pyconsolv.restart` records progress using `setup`, `orca`, `antechamber`, `frcmod`, `multiwfn`, `mcpb`, `tleap`, `equilibration` or `DONE`. The legacy `orca` and `multiwfn` keys also cover PySCF and internal RESP. A fragment job has its own checkpoint.
+
+To select a specific ORCA installation, set the absolute executable path before starting the job.
+
+```sh
+export PYCONSOLV_ORCA="/opt/ORCA 6/orca"
+```
+
+This setting takes precedence over PATH. Keep required companions such as
+`orca_2mkl` or `orca_vpot` beside the resolved executable. An explicit installation
+will not silently pick a missing helper from another version. Unset the variable
+to return to PATH discovery. On manual restart keep the input deck and geometry
+unchanged after the calculation finishes. Older GBW, XYZ or Hessian timestamps
+can trigger a fresh calculation.
 
 Existing ORCA inputs are preserved on restart. To raise memory after a frequency failure, edit `%maxcore` in `orca_calculations/freq/orca_freq.inp` and rerun. A successful manual restart must leave the normal termination footer and matching wavefunction and Hessian. Multiwfn mode regenerates missing Molden input using `orca_2mkl`.
 
@@ -156,3 +177,32 @@ Edit [the Markdown source](Manual/Manual_v1.1.md), then run `python tools/build_
 ## Citation
 
 R. A. Talmazan and M. Podewitz, [PyConSolv: A Python Package for Conformer Generation of (Metal-Containing) Systems in Explicit Solvent](https://pubs.acs.org/doi/full/10.1021/acs.jcim.3c00798), *Journal of Chemical Information and Modeling* **63** (2023), 5400–5407.
+
+
+### Inspecting fragments and analyzing solvation
+
+Use **View 3D** in the charge assignment or substructure review window to
+rotate the original coordinates. Labels use local one-based indices. PDB bonds
+are perceived by RDKit. XYZ previews show atomic positions. For boron-containing
+systems check the generated fragment names before setting `fragment_charges`.
+The fragment namer reserves B when boron occurs. This does not supply missing
+force-field parameters for boron.
+
+For a separate solvent analysis run the following command on the **solvated**
+AMBER topology and matching periodic trajectory with cpptraj on PATH.
+
+```sh
+python -m PyConSolv.solvation LIG_solv.prmtop sim-01.nc \
+    --solute :1-3 --solvent :WAT --inner 3.4 --outer 5.0 --cutoff 12 --output hydration
+```
+
+Replace the example masks with disjoint residue names or numbers from your
+topology. Check that both masks select atoms and the imaged solute is compact.
+Use one residue per solvent molecule. Distances are in angstroms. Choose shell
+boundaries appropriate to your solvent and a cutoff consistent with the box.
+The output directory must be new.
+
+- `shells.dat` contains per-frame [watershell](https://amberhub.chpc.utah.edu/watershell/) counts at both cutoffs.
+- `interaction.dat` contains [LIE](https://amberhub.chpc.utah.edu/lie/) electrostatic and van der Waals terms in kcal/mol for **all** selected solvent within the energy cutoffs. These are cutoff-dependent interaction energies, not binding free energies or full PME energies.
+- Add `--snapshots` to write one [mask](https://amberhub.chpc.utah.edu/mask/) PDB per frame showing the solute and whole first-shell solvent residues. Try a short trajectory first. The distance selection uses autoimaged coordinates.
+- Review `solvation.in` and `cpptraj.log` for the exact commands, masks and warnings. Shell membership can change from frame to frame.

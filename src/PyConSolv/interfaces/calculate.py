@@ -22,13 +22,26 @@ def terminated_normally(output):
 
 def orca_executable(name='orca'):
     """Locate ORCA or a companion program from the same installation."""
-    orca = shutil.which('orca')
-    if orca:
-        binary = Path(orca).resolve().with_name(name)
-        if binary.is_file() and os.access(binary, os.X_OK):
-            return str(binary)
+    configured = os.environ.get('PYCONSOLV_ORCA')
+    if configured:
+        driver = Path(configured).expanduser()
+        if not driver.is_absolute() or not driver.is_file() or not os.access(driver, os.X_OK):
+            raise ValueError('PYCONSOLV_ORCA must be the absolute path to an executable')
+    else:
+        driver = shutil.which('orca')
+    if driver:
+        driver = Path(driver).resolve()
+        if name == 'orca':
+            return str(driver)
+        # A symlink or a renamed driver need not be called "orca" on disk.
+        companion = driver.with_name(name + ('.exe' if driver.suffix.lower() == '.exe' else ''))
+        if companion.is_file() and os.access(companion, os.X_OK):
+            return str(companion)
+        if configured:
+            raise FileNotFoundError(f'Missing {name} alongside PYCONSOLV_ORCA: {companion}')
     found = shutil.which(name)
     return os.path.abspath(found) if found else None
+
 
 
 class Calculation:
@@ -71,8 +84,14 @@ class Calculation:
         elif calctype == 'sp':
             shutil.copyfile(geometry, directory / 'orca_opt.xyz')
 
+        # A recent log alone does not establish that the artifacts belong
+        # to this deck. For SP the copied XYZ is our input, not ORCA output.
+        artifacts = ['.out', '.gbw']
+        if calctype != 'sp':
+            artifacts.append('.hess' if calctype == 'freq' else '.xyz')
         if (resume and self._complete(directory, stem)
-                and out.stat().st_mtime_ns >= max(inp.stat().st_mtime_ns, geometry.stat().st_mtime_ns)):
+                and min((directory / (stem + ext)).stat().st_mtime_ns for ext in artifacts)
+                >= max(inp.stat().st_mtime_ns, geometry.stat().st_mtime_ns)):
             print(f'Reusing completed calculation in {directory}')
             self.status = 1
             return

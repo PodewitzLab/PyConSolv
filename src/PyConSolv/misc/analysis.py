@@ -79,8 +79,8 @@ class Analysis:
         self.cpptraj = CPPtraj()
         self.rank = []
         self.path = os.path.abspath(path)
-        self.homefolder = '/'.join(self.path.split('/')[:-1])
-        self.simname = self.path.split('/')[-1].split('.')[0]
+        self.homefolder = os.path.dirname(self.path)
+        self.simname = Path(self.path).stem
         self.alignMask = alignMask
         self.reps = []
         self.orcafile = 'orca_sp.inp'

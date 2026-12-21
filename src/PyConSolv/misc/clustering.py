@@ -63,7 +63,7 @@ run
         self.dpeaks = r"""parm LIG_dry.prmtop
 trajin dry_aligned.{}
 cluster c1 \
- dpeaks epsilon {} \
+ dpeaks epsilon {} choosepoints auto \
  rms !@H= \
  sieve {} random \
  out cnumvtime.dat \

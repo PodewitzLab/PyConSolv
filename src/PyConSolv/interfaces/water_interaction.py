@@ -62,7 +62,12 @@ class WaterInteractionCharges:
         self.cpu = cpu
         self.memory = memory
         self.scale_factor = scale_factor
-        self.orca_cmd = orca_cmd or shutil.which('orca') or 'orca'
+        from .calculate import orca_executable
+        if orca_cmd:
+            path = shutil.which(orca_cmd)
+            self.orca_cmd = os.path.abspath(path or orca_cmd)
+        else:
+            self.orca_cmd = orca_executable() or 'orca'
         self.status = 0
         self._cache = {}
         if workdir and not os.path.isdir(workdir):

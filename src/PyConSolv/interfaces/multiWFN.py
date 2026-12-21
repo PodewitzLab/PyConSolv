@@ -132,6 +132,9 @@ q
             molden.replace(molden.with_suffix('.input.bak'))
         result = subprocess.run([converter, self.orcaname, '-molden'], cwd=self.path)
         if result.returncode or not molden.is_file() or not molden.stat().st_size:
+            # Partial output with a fresh timestamp must not pass the next restart.
+            if molden.is_file():
+                molden.replace(molden.with_suffix('.input.failed'))
             print(Color.RED + f'Failed to generate {molden}' + Color.END)
             return False
         return True
